@@ -14,6 +14,17 @@ function lxcapiserver_debug($message, $data = null)
     error_log($log);
 }
 
+// 判断接口错误是否属于“容器已经在运行”，这种情况按成功处理。
+function lxcapiserver_IsAlreadyRunning($message)
+{
+    $message = strtolower((string)$message);
+
+    return strpos($message, 'already running') !== false
+        || strpos($message, 'already started') !== false
+        || strpos($message, '已在运行') !== false
+        || strpos($message, '已运行') !== false;
+}
+
 function lxcapiserver_MetaData()
 {
     return [
@@ -412,6 +423,10 @@ function lxcapiserver_On($params)
     if (isset($res['code']) && $res['code'] == 200) {
         return ['status' => 'success', 'msg' => $res['msg'] ?? '启动成功'];
     }
+
+    if (isset($res['msg']) && lxcapiserver_IsAlreadyRunning($res['msg'])) {
+        return ['status' => 'success', 'msg' => '容器已在运行'];
+    }
     
     return ['status' => 'error', 'msg' => $res['msg'] ?? '启动失败'];
 }
@@ -487,6 +502,10 @@ function lxcapiserver_UnsuspendAccount($params)
     
     if (isset($res['code']) && $res['code'] == 200) {
         return ['status' => 'success', 'msg' => $res['msg'] ?? '恢复成功'];
+    }
+
+    if (isset($res['msg']) && lxcapiserver_IsAlreadyRunning($res['msg'])) {
+        return ['status' => 'success', 'msg' => '容器已在运行'];
     }
     
     return ['status' => 'error', 'msg' => $res['msg'] ?? '恢复失败'];

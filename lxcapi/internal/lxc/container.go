@@ -111,13 +111,25 @@ func (c *Client) StartContainer(ctx context.Context, name string) error {
 	logger.Info("启动容器: %s", name)
 	data, err := c.put(ctx, fmt.Sprintf("/1.0/instances/%s/state", name), map[string]interface{}{"action": "start"})
 	if err != nil {
+		if isAlreadyRunningError(err) {
+			logger.Info("容器已在运行，跳过启动: %s", name)
+			return nil
+		}
 		return fmt.Errorf("启动容器失败: %v", err)
 	}
 	opPath, err := parseOperationID(data)
 	if err != nil {
+		if isAlreadyRunningError(err) {
+			logger.Info("容器已在运行，跳过启动: %s", name)
+			return nil
+		}
 		return fmt.Errorf("解析启动操作失败: %v", err)
 	}
 	if err := c.waitForOperation(ctx, opPath, 60); err != nil {
+		if isAlreadyRunningError(err) {
+			logger.Info("容器已在运行，跳过启动: %s", name)
+			return nil
+		}
 		return fmt.Errorf("等待容器启动失败: %v", err)
 	}
 
@@ -131,6 +143,19 @@ func (c *Client) StartContainer(ctx context.Context, name string) error {
 
 	logger.OK("容器启动成功: %s", name)
 	return nil
+}
+
+// isAlreadyRunningError 判断 Incus 是否因为容器已经在运行而拒绝启动。
+func isAlreadyRunningError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already running") ||
+		strings.Contains(msg, "already started") ||
+		strings.Contains(msg, "已在运行") ||
+		strings.Contains(msg, "已运行")
 }
 
 func (c *Client) StopContainer(ctx context.Context, name string) error {
