@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,9 +37,19 @@ type Manager struct {
 	egressRouter  *egress.Router
 	egressProxy   *egress.Server
 
-	bridgeIface string // LXC bridge iface for TPROXY rules
-	geoIPURL    string
+	bridgeIface  string // LXC bridge iface for TPROXY rules
+	geoIPURL     string
+	chnV4URL     string
+	chnV6URL     string
+	blockWindow  time.Duration
 	enableEgress bool
+
+	// per-port NFQUEUE rule handles (port → nft handles, for pause/resume)
+	portHandles  map[int][]string
+	portProtocol map[int]string // port → "tcp"/"udp"/"both"
+
+	// ports currently in CN-block state: port → expiry time
+	pausedPorts map[int]time.Time
 }
 
 var GlobalManager *Manager
@@ -46,13 +57,34 @@ var GlobalManager *Manager
 // InitManager initialises the firewall subsystem and starts all engines.
 // Call after ipv4/ipv6 managers have been initialised.
 func InitManager(bridgeIface, geoIPURL string, enableEgress bool) error {
+	return InitManagerFull(bridgeIface, geoIPURL, "", "", 90*time.Second, enableEgress)
+}
+
+// InitManagerFull is the full constructor used when chnroutes2 URLs and block window are configured.
+func InitManagerFull(bridgeIface, geoIPURL, chnV4URL, chnV6URL string, blockWindow time.Duration, enableEgress bool) error {
+	if chnV4URL == "" {
+		chnV4URL = DefaultChnV4URL
+	}
+	if chnV6URL == "" {
+		chnV6URL = DefaultChnV6URL
+	}
+	if blockWindow <= 0 {
+		blockWindow = 90 * time.Second
+	}
+
 	m := &Manager{
 		bridgeIface:  bridgeIface,
 		geoIPURL:     geoIPURL,
+		chnV4URL:     chnV4URL,
+		chnV6URL:     chnV6URL,
+		blockWindow:  blockWindow,
 		enableEgress: enableEgress,
+		portHandles:  make(map[int][]string),
+		portProtocol: make(map[int]string),
+		pausedPorts:  make(map[int]time.Time),
 	}
 
-	// 1. Build nftables lxcfilter table (flush then recreate; flush is best-effort)
+	// 1. Build nftables lxcfilter table (flush then recreate)
 	FlushNftFilterTable()
 	if err := InitNftFilterTable(); err != nil {
 		return fmt.Errorf("防火墙 nftables 初始化失败: %w", err)
@@ -62,7 +94,7 @@ func InitManager(bridgeIface, geoIPURL string, enableEgress bool) error {
 		logger.Warn("防火墙: blocked-CIDR 集合创建失败: %v", err)
 	}
 
-	// 2. Load GeoIP
+	// 2. Load GeoIP (cn.dat, used for FET hit srcIP check)
 	cnMatcher, err := m.loadOrFetchGeoIP()
 	if err != nil {
 		logger.Warn("防火墙 GeoIP 加载失败，将以无 CN 名单模式运行: %v", err)
@@ -70,29 +102,46 @@ func InitManager(bridgeIface, geoIPURL string, enableEgress bool) error {
 		m.cnMatcher = cnMatcher
 	}
 
-	// 3. Ingress engine
+	// 3. Load chnroutes2 CNIP set into nftables (kernel-side CN IP list)
+	if err := m.syncCNIPFromCache(); err != nil {
+		logger.Warn("防火墙: CNIP 集合加载失败，尝试后台下载: %v", err)
+		go func() {
+			if err := m.UpdateCNIPSet("", ""); err != nil {
+				logger.Warn("防火墙: CNIP 集合后台下载失败: %v", err)
+			}
+		}()
+	}
+
+	// 4. Ingress engine
 	engine := ingress.NewEngine()
 	if m.cnMatcher != nil {
 		engine.SetCNMatcher(m.cnMatcher)
 	}
+	// Wire FET-hit callback: engine calls back into Manager to pause port queue
+	engine.SetFETHitCallback(func(port int) {
+		m.onFETHit(port)
+	})
 	m.ingressEngine = engine
 
-	// 4. Load ingress rules from DB and push nftables rules
+	// 5. Load ingress rules from DB and push nftables rules
 	if err := m.reloadIngressRules(); err != nil {
 		logger.Warn("防火墙入站规则加载失败: %v", err)
 	}
 
-	// 5. Sync blocked CIDRs
+	// 6. Sync blocked CIDRs
 	if err := m.reloadBlockedCIDRs(); err != nil {
 		logger.Warn("防火墙封锁名单加载失败: %v", err)
 	}
 
-	// 6. Start ingress NFQUEUE engine
+	// 7. Start ingress NFQUEUE engine
 	if err := engine.Start(); err != nil {
 		logger.Warn("防火墙 NFQUEUE 引擎启动失败（需 Linux + CAP_NET_ADMIN）: %v", err)
 	}
 
-	// 7. Egress proxy (optional)
+	// 8. Start cleanup goroutine (restores paused ports after block window expires)
+	go m.pausedPortCleanup()
+
+	// 9. Egress proxy (optional)
 	if enableEgress {
 		router := egress.NewRouter()
 		m.egressRouter = router
@@ -230,13 +279,27 @@ func (m *Manager) reloadIngressRules() error {
 	// Rebuild nftables NFQUEUE rules
 	// (flush the forward chain and re-add; blocked drop rules added after)
 	flushChain(filterTable, filterChain)
+
+	// Re-insert priority rules at top (CN-block drop before NFQUEUE)
+	AddCNBlockRules()
+	AddBlockedDropRules()
+
+	// Add NFQUEUE rules and record handles per port
+	m.mu.Lock()
+	m.portHandles = make(map[int][]string)
+	m.portProtocol = make(map[int]string)
+	m.mu.Unlock()
+
 	for _, r := range rules {
-		if err := AddPortQueueRule(r.PublicPort, r.Protocol); err != nil {
+		handles, err := AddPortQueueRule(r.PublicPort, r.Protocol)
+		if err != nil {
 			logger.Warn("防火墙: 添加端口 %d NFQUEUE 规则失败: %v", r.PublicPort, err)
 		}
+		m.mu.Lock()
+		m.portHandles[r.PublicPort] = handles
+		m.portProtocol[r.PublicPort] = r.Protocol
+		m.mu.Unlock()
 	}
-	// Re-insert blocked-CIDR drop rules at top of forward chain
-	AddBlockedDropRules()
 
 	if m.ingressEngine != nil {
 		engineRules := make([]*ingress.Rule, 0, len(rules))
@@ -290,6 +353,119 @@ func flushChain(table, chain string) {
 	_ = exec.Command("nft", "flush", "chain", "inet", table, chain).Run()
 }
 
+// --- CNIP 集合（chnroutes2）+ blocked_ports（FET 临时封锁端口）---
+
+const (
+	cnipSet4         = "cnip4"
+	cnipSet6         = "cnip6"
+	blockedPortsSet  = "blocked_ports"
+	DefaultChnV4URL  = "https://github.com/misakaio/chnroutes2/raw/master/chnroutes2/ipv4.txt"
+	DefaultChnV6URL  = "https://github.com/misakaio/chnroutes2/raw/master/chnroutes2/ipv6.txt"
+	chnCachePathV4   = "data/chnroutes_v4.txt"
+	chnCachePathV6   = "data/chnroutes_v6.txt"
+)
+
+// InitCNIPSets 创建中国 IP 集合（cnip4/cnip6，interval 支持 CIDR）。
+func InitCNIPSets() error {
+	cmds := [][]string{
+		{"add", "set", "inet", filterTable, cnipSet4,
+			"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "}"},
+		{"add", "set", "inet", filterTable, cnipSet6,
+			"{", "type", "ipv6_addr", ";", "flags", "interval", ";", "}"},
+	}
+	for _, args := range cmds {
+		out, err := exec.Command("nft", args...).CombinedOutput()
+		if err != nil {
+			msg := strings.TrimSpace(string(out))
+			if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
+				return fmt.Errorf("nft %v 失败: %v (%s)", args, err, msg)
+			}
+		}
+	}
+	return nil
+}
+
+// InitBlockedPortSet 创建 blocked_ports 集合（带 timeout，内核自动到期删除元素）。
+func InitBlockedPortSet() error {
+	args := []string{"add", "set", "inet", filterTable, blockedPortsSet,
+		"{", "type", "inet_service", ";", "flags", "timeout", ";", "timeout", "90s", ";", "}"}
+	out, err := exec.Command("nft", args...).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
+			return fmt.Errorf("nft %v 失败: %v (%s)", args, err, msg)
+		}
+	}
+	return nil
+}
+
+// AddCNBlockRules 在 forward 链添加"CNIP 访问 blocked_ports 中端口则 drop"规则。
+// reloadIngressRules flush 链后需重新调用。
+func AddCNBlockRules() {
+	cmds := [][]string{
+		{"insert", "rule", "inet", filterTable, filterChain,
+			"ip", "saddr", "@" + cnipSet4, "tcp", "dport", "@" + blockedPortsSet, "drop"},
+		{"insert", "rule", "inet", filterTable, filterChain,
+			"ip6", "saddr", "@" + cnipSet6, "tcp", "dport", "@" + blockedPortsSet, "drop"},
+	}
+	for _, args := range cmds {
+		exec.Command("nft", args...).Run()
+	}
+}
+
+// AddBlockedPort 把端口加入 blocked_ports 集合（内核在 timeout 后自动移除）。
+// FET 命中后由 Engine 调用。端口在集合内期间，中国 IP 的 TCP 访问被内核直接 drop。
+func AddBlockedPort(port int, timeout time.Duration) error {
+	args := []string{"add", "element", "inet", filterTable, blockedPortsSet,
+		"{", fmt.Sprintf("%d", port), "timeout", fmt.Sprintf("%.0fs", timeout.Seconds()), "}"}
+	out, err := exec.Command("nft", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 添加 blocked_ports 元素失败(port=%d): %v (%s)",
+			port, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// SyncCNIPSet 用给定 CIDR 列表整体重建 cnip4/cnip6 集合。
+// 数据来自 chnroutes2 (https://github.com/misakaio/chnroutes2)。
+func SyncCNIPSet(cidrs []string) error {
+	var v4, v6 []string
+	for _, c := range cidrs {
+		c = strings.TrimSpace(c)
+		if c == "" || strings.HasPrefix(c, "#") {
+			continue
+		}
+		if strings.Contains(c, ":") {
+			v6 = append(v6, c)
+		} else {
+			v4 = append(v4, c)
+		}
+	}
+
+	_ = exec.Command("nft", "flush", "set", "inet", filterTable, cnipSet4).Run()
+	_ = exec.Command("nft", "flush", "set", "inet", filterTable, cnipSet6).Run()
+
+	// 分批写入（8000+ 条目，单条命令行长度受限）
+	if err := addSetElements(cnipSet4, v4); err != nil {
+		return err
+	}
+	if err := addSetElements(cnipSet6, v6); err != nil {
+		return err
+	}
+	logger.OK("防火墙: CNIP 集合同步完成 (IPv4: %d, IPv6: %d)", len(v4), len(v6))
+	return nil
+}
+
+// PausePortQueue 删除指定端口的 NFQUEUE 规则（FET 封锁期间不再送检，直接由内核 drop）。
+func PausePortQueue(port int, protocol string) {
+	RemovePortQueueRule(port, protocol)
+}
+
+// ResumePortQueue 恢复指定端口的 NFQUEUE 规则（FET 封锁到期后重新检测）。
+func ResumePortQueue(port int, protocol string) ([]string, error) {
+	return AddPortQueueRule(port, protocol)
+}
+
 func downloadFile(url string) ([]byte, error) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Get(url)
@@ -318,4 +494,151 @@ func (m *Manager) reloadBlockedCIDRs() error {
 		cidrs = append(cidrs, r.CIDR)
 	}
 	return SyncBlockedCIDRs(cidrs)
+}
+
+// onFETHit is called by the ingress Engine when FET is detected on a port.
+// It adds the port to the nftables blocked_ports set (kernel drops CN IPs automatically)
+// and removes the NFQUEUE rule for that port until the block window expires.
+func (m *Manager) onFETHit(port int) {
+	m.mu.Lock()
+	proto, ok := m.portProtocol[port]
+	m.mu.Unlock()
+	if !ok {
+		proto = "tcp"
+	}
+
+	// Add to nftables blocked_ports (kernel drops @cnip4/@cnip6 traffic to this port)
+	if err := AddBlockedPort(port, m.blockWindow); err != nil {
+		logger.Warn("防火墙: blocked_ports 写入失败(port=%d): %v", port, err)
+	}
+
+	// Pause NFQUEUE rule for this port (no need to send CN traffic to userspace)
+	PausePortQueue(port, proto)
+
+	// Record expiry so cleanup goroutine can resume
+	m.mu.Lock()
+	m.pausedPorts[port] = time.Now().Add(m.blockWindow)
+	m.mu.Unlock()
+
+	logger.Info("防火墙: 端口 %d FET 命中，已封锁中国 IP 访问 %v", port, m.blockWindow)
+}
+
+// pausedPortCleanup watches pausedPorts and re-enables NFQUEUE rules after expiry.
+func (m *Manager) pausedPortCleanup() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			now := time.Now()
+			m.mu.Lock()
+			expired := make([]int, 0)
+			for port, exp := range m.pausedPorts {
+				if now.After(exp) {
+					expired = append(expired, port)
+				}
+			}
+			for _, port := range expired {
+				delete(m.pausedPorts, port)
+			}
+			m.mu.Unlock()
+
+			for _, port := range expired {
+				m.mu.RLock()
+				proto := m.portProtocol[port]
+				m.mu.RUnlock()
+				if proto == "" {
+					proto = "tcp"
+				}
+				handles, err := ResumePortQueue(port, proto)
+				if err != nil {
+					logger.Warn("防火墙: 端口 %d NFQUEUE 规则恢复失败: %v", port, err)
+				} else {
+					m.mu.Lock()
+					m.portHandles[port] = handles
+					m.mu.Unlock()
+					logger.Info("防火墙: 端口 %d 封锁到期，已恢复 NFQUEUE 检测", port)
+				}
+			}
+		}
+	}
+}
+
+// PausedPorts returns currently blocked ports and their expiry times (for API).
+func (m *Manager) PausedPorts() map[int]time.Time {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[int]time.Time, len(m.pausedPorts))
+	for k, v := range m.pausedPorts {
+		out[k] = v
+	}
+	return out
+}
+
+// UpdateCNIPSet downloads chnroutes2 and syncs the cnip4/cnip6 nftables sets.
+// Pass empty strings to use configured/default URLs.
+func (m *Manager) UpdateCNIPSet(v4URL, v6URL string) error {
+	if v4URL == "" {
+		v4URL = m.chnV4URL
+	}
+	if v6URL == "" {
+		v6URL = m.chnV6URL
+	}
+
+	logger.Info("防火墙: 正在从 chnroutes2 更新 CNIP 集合...")
+	var allCIDRs []string
+
+	v4Data, err := downloadFile(v4URL)
+	if err != nil {
+		logger.Warn("防火墙: 下载 chnroutes2 IPv4 失败: %v", err)
+	} else {
+		_ = os.MkdirAll("data", 0750)
+		_ = os.WriteFile(chnCachePathV4, v4Data, 0640)
+		for _, line := range strings.Split(string(v4Data), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.HasPrefix(line, "#") {
+				allCIDRs = append(allCIDRs, line)
+			}
+		}
+	}
+
+	v6Data, err := downloadFile(v6URL)
+	if err != nil {
+		logger.Warn("防火墙: 下载 chnroutes2 IPv6 失败: %v", err)
+	} else {
+		_ = os.WriteFile(chnCachePathV6, v6Data, 0640)
+		for _, line := range strings.Split(string(v6Data), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.HasPrefix(line, "#") {
+				allCIDRs = append(allCIDRs, line)
+			}
+		}
+	}
+
+	if len(allCIDRs) == 0 {
+		return fmt.Errorf("CNIP 数据为空，跳过更新")
+	}
+	return SyncCNIPSet(allCIDRs)
+}
+
+// syncCNIPFromCache loads CNIP data from local cache files (no network call).
+func (m *Manager) syncCNIPFromCache() error {
+	var allCIDRs []string
+	v4Data, err4 := os.ReadFile(chnCachePathV4)
+	v6Data, err6 := os.ReadFile(chnCachePathV6)
+	if err4 != nil && err6 != nil {
+		return fmt.Errorf("无 chnroutes2 缓存文件")
+	}
+	for _, data := range [][]byte{v4Data, v6Data} {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.HasPrefix(line, "#") {
+				allCIDRs = append(allCIDRs, line)
+			}
+		}
+	}
+	if len(allCIDRs) == 0 {
+		return fmt.Errorf("缓存文件内容为空")
+	}
+	return SyncCNIPSet(allCIDRs)
 }

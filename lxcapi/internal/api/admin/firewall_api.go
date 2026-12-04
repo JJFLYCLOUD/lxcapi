@@ -336,3 +336,48 @@ func UpdateGeoIP(c *gin.Context) {
 	}
 	response.Success(c, gin.H{"message": "GeoIP 更新成功"})
 }
+
+// UpdateChnRoutes POST /api/admin/firewall/chnroutes/update
+// 触发从 chnroutes2 重新下载并同步 cnip4/cnip6 nftables 集合。
+func UpdateChnRoutes(c *gin.Context) {
+	var req struct {
+		V4URL string `json:"v4_url"`
+		V6URL string `json:"v6_url"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	go func() {
+		if err := fw.UpdateCNIPSet(req.V4URL, req.V6URL); err != nil {
+			// 后台任务，错误仅记录，不影响 HTTP 响应
+			_ = err
+		}
+	}()
+	response.Success(c, gin.H{"message": "CNIP 集合更新已在后台启动"})
+}
+
+// GetBlockedPorts GET /api/admin/firewall/blocked-ports
+// 返回当前因 FET 命中而被封锁的端口及到期时间。
+func GetBlockedPorts(c *gin.Context) {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	ports := fw.PausedPorts()
+	type portEntry struct {
+		Port      int    `json:"port"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	entries := make([]portEntry, 0, len(ports))
+	for port, exp := range ports {
+		entries = append(entries, portEntry{
+			Port:      port,
+			ExpiresAt: exp.UTC().Format("2006-01-02T15:04:05Z"),
+		})
+	}
+	response.Success(c, entries)
+}

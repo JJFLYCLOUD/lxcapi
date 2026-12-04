@@ -27,6 +27,12 @@ type FirewallConfig struct {
 	BridgeIface string `yaml:"bridge_iface"`
 	// EnableEgress 启用出站域名分流（TPROXY 透明代理）
 	EnableEgress bool `yaml:"enable_egress"`
+	// ChnRoutesV4URL chnroutes2 IPv4 CIDR 列表 URL（空=使用内置默认值）
+	ChnRoutesV4URL string `yaml:"chnroutes_url_v4"`
+	// ChnRoutesV6URL chnroutes2 IPv6 CIDR 列表 URL（空=使用内置默认值）
+	ChnRoutesV6URL string `yaml:"chnroutes_url_v6"`
+	// BlockWindow FET 命中后封锁端口的持续时间（如 "90s"、"5m"）
+	BlockWindow string `yaml:"block_window"`
 }
 
 type SystemConfig struct {

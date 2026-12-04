@@ -43,6 +43,12 @@ func InitNftFilterTable() error {
 			}
 		}
 	}
+	if err := InitCNIPSets(); err != nil {
+		logger.Warn("防火墙: CNIP 集合创建失败: %v", err)
+	}
+	if err := InitBlockedPortSet(); err != nil {
+		logger.Warn("防火墙: blocked_ports 集合创建失败: %v", err)
+	}
 	logger.OK("nftables 防火墙表 %s 初始化完成", filterTable)
 	return nil
 }
@@ -62,19 +68,25 @@ func FlushNftFilterTable() {
 }
 
 // AddPortQueueRule 在 lxcfilter forward chain 添加将指定端口发往 NFQUEUE 的规则（bypass=fail-open）。
-func AddPortQueueRule(port int, protocol string) error {
+// 返回每个协议对应的 nftables rule handle（用于后续 PausePortQueue 删除）。
+func AddPortQueueRule(port int, protocol string) ([]string, error) {
+	var handles []string
 	for _, proto := range expandProtocol(protocol) {
 		args := []string{"add", "rule", "inet", filterTable, filterChain,
 			proto, "dport", fmt.Sprintf("%d", port),
 			"queue", "num", fmt.Sprintf("%d", nfqueueNum), "bypass"}
 		out, err := exec.Command("nft", args...).CombinedOutput()
 		if err != nil {
-			return fmt.Errorf("nft 添加 NFQUEUE 规则失败(port=%d %s): %v (%s)",
+			return handles, fmt.Errorf("nft 添加 NFQUEUE 规则失败(port=%d %s): %v (%s)",
 				port, proto, err, strings.TrimSpace(string(out)))
 		}
+		// 查找刚添加规则的 handle
+		hs := findHandles(filterTable, filterChain,
+			[]string{proto, fmt.Sprintf("dport %d", port), "queue"})
+		handles = append(handles, hs...)
 		logger.Info("nft 添加 NFQUEUE 规则: %s dport %d → queue %d", proto, port, nfqueueNum)
 	}
-	return nil
+	return handles, nil
 }
 
 // RemovePortQueueRule 删除 lxcfilter forward chain 中指定端口的 NFQUEUE 规则。

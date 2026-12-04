@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"sync"
-	"time"
 
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/google/gopacket"
@@ -20,8 +19,6 @@ import (
 const (
 	queueNum  = 4032 // 防火墙专用 NFQUEUE 编号，避开常见服务
 	queueSize = 4096
-
-	fetBlockTTL = 90 * time.Second // FET 判定后封锁窗口
 )
 
 // IPMatcher 判断一个 IP 是否属于特定地理位置/名单。
@@ -38,22 +35,13 @@ type Rule struct {
 	Enabled  bool
 }
 
-// blockKey 唯一标识一个 (src IP, dst port) 封锁条目。
-type blockKey struct {
-	IP   [16]byte
-	Port int
-}
-
 // Engine 在 NFQUEUE 上对入站 TCP 流量进行协议检测和访问控制。
 type Engine struct {
 	mu sync.RWMutex
 
-	cnMatcher IPMatcher       // 中国 IP 名单
-	rules     map[int][]*Rule // dst-port -> rules
-
-	// FET 临时封锁：判定为全加密流量后，在 fetBlockTTL 时间内
-	// 记录 (cn-src-ip, dst-port) 对，同一连接到来直接 drop。
-	fetBlocked map[blockKey]time.Time
+	cnMatcher      IPMatcher       // 中国 IP 名单（FET 命中后判断 srcIP）
+	rules          map[int][]*Rule // dst-port -> rules
+	onBlockPort    func(port int)  // FET 命中时回调 Manager（端口级封锁）
 
 	nf     *nfqueue.Nfqueue
 	ctx    context.Context
@@ -63,9 +51,16 @@ type Engine struct {
 // NewEngine 创建入站检测引擎，不立即启动 NFQUEUE 监听。
 func NewEngine() *Engine {
 	return &Engine{
-		rules:      make(map[int][]*Rule),
-		fetBlocked: make(map[blockKey]time.Time),
+		rules: make(map[int][]*Rule),
 	}
+}
+
+// SetFETHitCallback 注入 FET 命中回调（由 Manager 在初始化时注入）。
+// 当 Engine 检测到 FET 流量且 srcIP 属于中国时，调用 cb(dstPort)。
+func (e *Engine) SetFETHitCallback(cb func(port int)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onBlockPort = cb
 }
 
 // SetCNMatcher 设置/更新中国 IP 匹配器（热更新，线程安全）。
@@ -138,8 +133,6 @@ func (e *Engine) Start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	e.ctx = ctx
 	e.cancel = cancel
-
-	go e.cleanupLoop()
 
 	if err := nf.RegisterWithErrorFunc(ctx, e.processPacket, func(err error) int {
 		if ctx.Err() != nil {
@@ -223,19 +216,11 @@ func (e *Engine) classify(raw []byte) int {
 	e.mu.RLock()
 	rules := e.rules[int(dstPort)]
 	cnMatcher := e.cnMatcher
+	onBlockPort := e.onBlockPort
 	e.mu.RUnlock()
 
 	if len(rules) == 0 {
 		return nfqueue.NfAccept
-	}
-
-	// 检查 FET 临时封锁缓存
-	key := makeBlockKey(srcIP, int(dstPort))
-	e.mu.RLock()
-	expiry, isFetBlocked := e.fetBlocked[key]
-	e.mu.RUnlock()
-	if isFetBlocked && time.Now().Before(expiry) {
-		return nfqueue.NfDrop
 	}
 
 	for _, rule := range rules {
@@ -251,51 +236,19 @@ func (e *Engine) classify(raw []byte) int {
 		case "fet_cn_block":
 			if len(payload) > 0 && IsFET(payload) {
 				if cnMatcher != nil && cnMatcher.Contains(srcIP) {
-					e.recordFETBlock(key)
-					logger.Info("防火墙: 封锁中国 IP FET 流量 src=%s dport=%d", srcIP, dstPort)
+					// 中国 IP + FET：通知 Manager 封锁该端口（nftables 内核 drop）
+					if onBlockPort != nil {
+						go onBlockPort(int(dstPort))
+					}
+					logger.Warn("防火墙: FET 命中 src=%s dport=%d，封锁端口", srcIP, dstPort)
 					return nfqueue.NfDrop
 				}
+				// 非中国 IP：仅记录日志，放行
+				logger.Info("防火墙: FET 流量（非中国 IP，放行）src=%s dport=%d", srcIP, dstPort)
 			}
 		}
 	}
 	return nfqueue.NfAccept
-}
-
-func (e *Engine) recordFETBlock(key blockKey) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.fetBlocked[key] = time.Now().Add(fetBlockTTL)
-}
-
-// cleanupLoop 定期清除过期的 FET 封锁缓存。
-func (e *Engine) cleanupLoop() {
-	ticker := time.NewTicker(60 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			e.mu.Lock()
-			now := time.Now()
-			for k, exp := range e.fetBlocked {
-				if now.After(exp) {
-					delete(e.fetBlocked, k)
-				}
-			}
-			e.mu.Unlock()
-		case <-e.ctx.Done():
-			return
-		}
-	}
-}
-
-func makeBlockKey(ip net.IP, port int) blockKey {
-	var k blockKey
-	k.Port = port
-	normalized := ip.To16()
-	if normalized != nil {
-		copy(k.IP[:], normalized)
-	}
-	return k
 }
 
 // 以下为 nftables 管理辅助函数，构造 lxcfilter 表的 NFQUEUE 规则。

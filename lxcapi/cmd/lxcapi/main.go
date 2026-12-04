@@ -88,7 +88,17 @@ func main() {
 	// 防火墙初始化（需 IPv4/IPv6 网络组件已就绪）
 	if cfg.Firewall.Enable {
 		fwCfg := cfg.Firewall
-		if err := firewall.InitManager(fwCfg.BridgeIface, fwCfg.GeoIPURL, fwCfg.EnableEgress); err != nil {
+		blockWindow := 90 * time.Second
+		if fwCfg.BlockWindow != "" {
+			if d, err := time.ParseDuration(fwCfg.BlockWindow); err == nil {
+				blockWindow = d
+			}
+		}
+		if err := firewall.InitManagerFull(
+			fwCfg.BridgeIface, fwCfg.GeoIPURL,
+			fwCfg.ChnRoutesV4URL, fwCfg.ChnRoutesV6URL,
+			blockWindow, fwCfg.EnableEgress,
+		); err != nil {
 			logger.Error("防火墙初始化失败: %v", err)
 		}
 	} else {
@@ -395,6 +405,8 @@ func main() {
 		adminAPI.POST("/firewall/blocked-cidrs", admin.CreateBlockedCIDR)
 		adminAPI.DELETE("/firewall/blocked-cidrs/:id", admin.DeleteBlockedCIDR)
 		adminAPI.POST("/firewall/geoip/update", admin.UpdateGeoIP)
+		adminAPI.POST("/firewall/chnroutes/update", admin.UpdateChnRoutes)
+		adminAPI.GET("/firewall/blocked-ports", admin.GetBlockedPorts)
 	}
 
 	r.GET("/api/public/ip-pool-settings", admin.GetIPPoolSettingsPublic)
