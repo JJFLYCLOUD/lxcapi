@@ -72,6 +72,9 @@ func Init() error {
 		&models.IPPoolSettings{},
 		&models.AccessToken{},
 		&models.IPv6NeighborConfig{},
+		&models.FirewallPortRule{},
+		&models.DomainRoute{},
+		&models.BlockedCIDR{},
 	); err != nil {
 		return err
 	}

@@ -14,6 +14,19 @@ type Config struct {
 	Task     TaskConfig     `yaml:"task"`
 	Admin    AdminConfig    `yaml:"admin"`
 	Plugins  PluginsConfig  `yaml:"plugins"`
+	Firewall FirewallConfig `yaml:"firewall"`
+}
+
+// FirewallConfig 防火墙配置。
+type FirewallConfig struct {
+	// Enable 总开关；关闭时不初始化任何 nftables/NFQUEUE/TPROXY
+	Enable bool `yaml:"enable"`
+	// GeoIPURL 中国 IP 名单数据源（v2ray geoip .dat 格式）
+	GeoIPURL string `yaml:"geoip_url"`
+	// BridgeIface LXC bridge 网卡名（TPROXY 出站规则用，如 incusbr0）
+	BridgeIface string `yaml:"bridge_iface"`
+	// EnableEgress 启用出站域名分流（TPROXY 透明代理）
+	EnableEgress bool `yaml:"enable_egress"`
 }
 
 type SystemConfig struct {

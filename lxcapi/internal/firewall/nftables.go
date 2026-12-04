@@ -1,0 +1,283 @@
+package firewall
+
+import (
+	"fmt"
+	"os/exec"
+	"strings"
+
+	"lxcapi/pkg/logger"
+)
+
+const (
+	filterTable = "lxcfilter"
+	filterChain = "forward"
+
+	// nfqueueNum 与 ingress 包的 queueNum 常量保持一致
+	nfqueueNum = 4032
+
+	// TPROXY 相关常量
+	tproxyMark  = 0x1
+	tproxyTable = 100 // ip rule 策略路由表号
+	TproxyPort  = 7892
+)
+
+// InitNftFilterTable 创建 inet lxcfilter 表及所需 chain。
+// priority -150 确保在 lxcnat (-100 nat) 之前检查。
+func InitNftFilterTable() error {
+	cmds := [][]string{
+		{"add", "table", "inet", filterTable},
+		// forward chain: 拦截经宿主机转发的容器入站流量
+		{"add", "chain", "inet", filterTable, filterChain,
+			"{", "type", "filter", "hook", "forward", "priority", "-150", ";", "}"},
+		// prerouting chain: TPROXY 出站流量须在 prerouting 拦截
+		{"add", "chain", "inet", filterTable, "prerouting",
+			"{", "type", "filter", "hook", "prerouting", "priority", "-150", ";", "}"},
+	}
+	for _, args := range cmds {
+		out, err := exec.Command("nft", args...).CombinedOutput()
+		if err != nil {
+			msg := strings.TrimSpace(string(out))
+			// 表/链已存在不算错误
+			if !strings.Contains(msg, "already exists") {
+				return fmt.Errorf("nft %v 失败: %v (%s)", args, err, msg)
+			}
+		}
+	}
+	logger.OK("nftables 防火墙表 %s 初始化完成", filterTable)
+	return nil
+}
+
+// FlushNftFilterTable 删除整个 lxcfilter 表（启动时与 lxcnat/lxcip 同步清理）。
+func FlushNftFilterTable() {
+	out, err := exec.Command("nft", "delete", "table", "inet", filterTable).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "No such file") &&
+			!strings.Contains(msg, "Could not process") &&
+			!strings.Contains(msg, "table not found") &&
+			!strings.Contains(msg, "No such") {
+			logger.Warn("nft 删除防火墙表失败: %v (%s)", err, msg)
+		}
+	}
+}
+
+// AddPortQueueRule 在 lxcfilter forward chain 添加将指定端口发往 NFQUEUE 的规则（bypass=fail-open）。
+func AddPortQueueRule(port int, protocol string) error {
+	for _, proto := range expandProtocol(protocol) {
+		args := []string{"add", "rule", "inet", filterTable, filterChain,
+			proto, "dport", fmt.Sprintf("%d", port),
+			"queue", "num", fmt.Sprintf("%d", nfqueueNum), "bypass"}
+		out, err := exec.Command("nft", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("nft 添加 NFQUEUE 规则失败(port=%d %s): %v (%s)",
+				port, proto, err, strings.TrimSpace(string(out)))
+		}
+		logger.Info("nft 添加 NFQUEUE 规则: %s dport %d → queue %d", proto, port, nfqueueNum)
+	}
+	return nil
+}
+
+// RemovePortQueueRule 删除 lxcfilter forward chain 中指定端口的 NFQUEUE 规则。
+func RemovePortQueueRule(port int, protocol string) {
+	for _, proto := range expandProtocol(protocol) {
+		for {
+			handles := findHandles(filterTable, filterChain,
+				[]string{proto, fmt.Sprintf("dport %d", port)})
+			if len(handles) == 0 {
+				break
+			}
+			for _, h := range handles {
+				exec.Command("nft", "delete", "rule", "inet", filterTable, filterChain, "handle", h).Run()
+			}
+		}
+	}
+}
+
+// AddTProxyEgressRule 在 lxcfilter prerouting 添加 TPROXY 规则，
+// 将容器出站 TCP 流量重定向到本机 TproxyPort，并打上 tproxyMark。
+// bridgeIface 是 LXC bridge 网卡名称（如 incusbr0）。
+func AddTProxyEgressRule(bridgeIface string) error {
+	port := fmt.Sprintf("%d", TproxyPort)
+	mark := fmt.Sprintf("0x%x", tproxyMark)
+
+	// 先放行目标为本机地址的流量（容器访问宿主机服务不走 TPROXY）
+	fibArgs := []string{
+		"add", "rule", "inet", filterTable, "prerouting",
+		"iifname", bridgeIface, "fib", "daddr", "type", "local", "accept",
+	}
+	out, err := exec.Command("nft", fibArgs...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 添加 TPROXY 放行规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	// 仅 TCP 走 TPROXY（UDP 未实现中继，拦截会破坏 DNS）。
+	// 排除 RFC1918 私有段（容器内通信不需要 TPROXY）。
+	tcpArgs := []string{
+		"add", "rule", "inet", filterTable, "prerouting",
+		"iifname", bridgeIface,
+		"ip", "daddr", "!=", "10.0.0.0/8",
+		"ip", "daddr", "!=", "172.16.0.0/12",
+		"ip", "daddr", "!=", "192.168.0.0/16",
+		"tcp",
+		"tproxy", "to", ":" + port,
+		"meta", "mark", "set", mark,
+	}
+	out, err = exec.Command("nft", tcpArgs...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 添加 TPROXY TCP 规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	logger.OK("nft TPROXY 出站规则已添加 (iif=%s → :%d, TCP)", bridgeIface, TproxyPort)
+	return nil
+}
+
+// SetupTProxyPolicyRoute 配置 TPROXY 所需的 ip rule + ip route 策略路由。
+// 有 tproxyMark 的包通过表 tproxyTable 路由到 lo。
+func SetupTProxyPolicyRoute() error {
+	mark := fmt.Sprintf("0x%x", tproxyMark)
+	table := fmt.Sprintf("%d", tproxyTable)
+
+	// ip rule add fwmark <mark> lookup <table>
+	out, err := exec.Command("ip", "rule", "add", "fwmark", mark, "lookup", table).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
+			return fmt.Errorf("ip rule 添加失败: %v (%s)", err, msg)
+		}
+	}
+
+	// ip route add local 0.0.0.0/0 dev lo table <table>
+	out, err = exec.Command("ip", "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", table).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
+			return fmt.Errorf("ip route 添加失败: %v (%s)", err, msg)
+		}
+	}
+	logger.OK("TPROXY 策略路由配置完成 (mark=%s table=%s)", mark, table)
+	return nil
+}
+
+// CleanupTProxyPolicyRoute 删除 TPROXY 策略路由（服务停止时调用）。
+func CleanupTProxyPolicyRoute() {
+	mark := fmt.Sprintf("0x%x", tproxyMark)
+	table := fmt.Sprintf("%d", tproxyTable)
+	exec.Command("ip", "rule", "del", "fwmark", mark, "lookup", table).Run()
+	exec.Command("ip", "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", table).Run()
+}
+
+// findHandles 在指定表/链中查找含有 groups 中所有词组的规则 handle。
+func findHandles(table, chain string, groups []string) []string {
+	out, err := exec.Command("nft", "-a", "list", "chain", "inet", table, chain).CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	var handles []string
+	for _, line := range strings.Split(string(out), "\n") {
+		match := true
+		for _, g := range groups {
+			if !strings.Contains(line, g) {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		if idx := strings.Index(line, "# handle "); idx >= 0 {
+			h := strings.TrimSpace(line[idx+len("# handle "):])
+			if h != "" {
+				handles = append(handles, h)
+			}
+		}
+	}
+	return handles
+}
+
+// expandProtocol ...
+// --- BlockedCIDR 名单（nftables named set）---
+
+const (
+	blockedSet4 = "blocked4"
+	blockedSet6 = "blocked6"
+)
+
+// AddBlockedDropRules 添加"拒绝名单来源访问容器端口"规则（forward 链最前）。
+// reloadIngressRules flush 链后需重新调用。
+func AddBlockedDropRules() {
+	cmds := [][]string{
+		{"insert", "rule", "inet", filterTable, filterChain, "ip", "saddr", "@" + blockedSet4, "drop"},
+		{"insert", "rule", "inet", filterTable, filterChain, "ip6", "saddr", "@" + blockedSet6, "drop"},
+	}
+	for _, args := range cmds {
+		exec.Command("nft", args...).Run()
+	}
+}
+
+// InitBlockedSets 创建 lxcfilter 中的 blocked4/blocked6 地址集合（interval 支持 CIDR）。
+func InitBlockedSets() error {
+	cmds := [][]string{
+		{"add", "set", "inet", filterTable, blockedSet4,
+			"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "}"},
+		{"add", "set", "inet", filterTable, blockedSet6,
+			"{", "type", "ipv6_addr", ";", "flags", "interval", ";", "}"},
+	}
+	for _, args := range cmds {
+		out, err := exec.Command("nft", args...).CombinedOutput()
+		if err != nil {
+			msg := strings.TrimSpace(string(out))
+			if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
+				return fmt.Errorf("nft %v 失败: %v (%s)", args, err, msg)
+			}
+		}
+	}
+	AddBlockedDropRules()
+	return nil
+}
+
+// SyncBlockedCIDRs 用给定 CIDR 列表整体重建 blocked4/blocked6 集合内容。
+func SyncBlockedCIDRs(cidrs []string) error {
+	var v4, v6 []string
+	for _, c := range cidrs {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		if strings.Contains(c, ":") {
+			v6 = append(v6, c)
+		} else {
+			v4 = append(v4, c)
+		}
+	}
+
+	exec.Command("nft", "flush", "set", "inet", filterTable, blockedSet4).Run()
+	exec.Command("nft", "flush", "set", "inet", filterTable, blockedSet6).Run()
+
+	if err := addSetElements(blockedSet4, v4); err != nil {
+		return err
+	}
+	if err := addSetElements(blockedSet6, v6); err != nil {
+		return err
+	}
+	logger.Info("防火墙: 已同步封锁名单 (IPv4: %d, IPv6: %d)", len(v4), len(v6))
+	return nil
+}
+
+func addSetElements(setName string, items []string) error {
+	for _, item := range items {
+		args := []string{"add", "element", "inet", filterTable, setName, "{", item, "}"}
+		out, err := exec.Command("nft", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("nft 添加集合元素失败(%s %s): %v (%s)",
+				setName, item, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+func expandProtocol(protocol string) []string {
+	if protocol == "both" {
+		return []string{"tcp", "udp"}
+	}
+	return []string{protocol}
+}

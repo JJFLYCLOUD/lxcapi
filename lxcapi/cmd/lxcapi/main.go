@@ -19,6 +19,7 @@ import (
 	"lxcapi/internal/core"
 	"lxcapi/internal/db"
 	"lxcapi/internal/executor"
+	"lxcapi/internal/firewall"
 	"lxcapi/internal/ipv4"
 	"lxcapi/internal/ipv6"
 	"lxcapi/internal/middleware"
@@ -83,7 +84,17 @@ func main() {
 	if err := ipv6.InitManager(); err != nil {
 		logger.Error("IPv6管理器初始化失败: %v", err)
 	}
-	
+
+	// 防火墙初始化（需 IPv4/IPv6 网络组件已就绪）
+	if cfg.Firewall.Enable {
+		fwCfg := cfg.Firewall
+		if err := firewall.InitManager(fwCfg.BridgeIface, fwCfg.GeoIPURL, fwCfg.EnableEgress); err != nil {
+			logger.Error("防火墙初始化失败: %v", err)
+		}
+	} else {
+		logger.Info("防火墙已禁用（config.yaml firewall.enable: false）")
+	}
+
 	var portMappingV4Count int64
 	db.DB.Model(&models.PortMappingV4{}).Count(&portMappingV4Count)
 	logger.OK("IPv4端口映射: %d条规则", portMappingV4Count)
@@ -310,6 +321,12 @@ func main() {
 		systemAPI.POST("/containers/:name/credential/regenerate", system.RegenerateContainerCredential)
 		systemAPI.POST("/console/create-token", console.CreateToken)
 		systemAPI.GET("/admin/access-token", system.GetAdminAccessToken)
+
+		// Firewall read-only
+		systemAPI.GET("/firewall/port-rules", system.ListFirewallPortRules)
+		systemAPI.GET("/firewall/domain-routes", system.ListDomainRoutes)
+		systemAPI.GET("/firewall/blocked-cidrs", system.ListBlockedCIDRs)
+		systemAPI.POST("/firewall/geoip/update", system.UpdateGeoIP)
 	}
 
 	r.GET("/api/public/port-range-config", admin.GetPortRangeConfigPublic)
@@ -364,6 +381,20 @@ func main() {
 		adminAPI.POST("/console/create-token", console.CreateToken)
 		adminAPI.GET("/network/nat", admin.GetNetworkNATStatus)
 		adminAPI.POST("/network/nat", admin.SetNetworkNATStatus)
+
+		// Firewall management
+		adminAPI.GET("/firewall/port-rules", admin.ListFirewallPortRules)
+		adminAPI.POST("/firewall/port-rules", admin.CreateFirewallPortRule)
+		adminAPI.PUT("/firewall/port-rules/:id", admin.UpdateFirewallPortRule)
+		adminAPI.DELETE("/firewall/port-rules/:id", admin.DeleteFirewallPortRule)
+		adminAPI.GET("/firewall/domain-routes", admin.ListDomainRoutes)
+		adminAPI.POST("/firewall/domain-routes", admin.CreateDomainRoute)
+		adminAPI.PUT("/firewall/domain-routes/:id", admin.UpdateDomainRoute)
+		adminAPI.DELETE("/firewall/domain-routes/:id", admin.DeleteDomainRoute)
+		adminAPI.GET("/firewall/blocked-cidrs", admin.ListBlockedCIDRs)
+		adminAPI.POST("/firewall/blocked-cidrs", admin.CreateBlockedCIDR)
+		adminAPI.DELETE("/firewall/blocked-cidrs/:id", admin.DeleteBlockedCIDR)
+		adminAPI.POST("/firewall/geoip/update", admin.UpdateGeoIP)
 	}
 
 	r.GET("/api/public/ip-pool-settings", admin.GetIPPoolSettingsPublic)
@@ -443,6 +474,10 @@ func main() {
 	}
 
 	pluginManager.StopAll()
+	if fw := firewall.GlobalManager; fw != nil {
+		fw.Stop()
+		logger.OK("防火墙已关闭")
+	}
 	logger.OK("服务已退出")
 }
 
