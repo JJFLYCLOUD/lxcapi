@@ -72,6 +72,11 @@ func (s *ContainerService) Create(ctx context.Context, req *models.CreateContain
 	if req.Memory > 0 {
 		memory = fmt.Sprintf("%dMB", req.Memory)
 	}
+	memorySwapMB := int(req.MemorySwap)
+	if memorySwapMB < 0 {
+		return fmt.Errorf("Swap大小不能为负数")
+	}
+	memorySwap := fmt.Sprintf("%dMB", memorySwapMB)
 	disk := ""
 	if req.Disk > 0 {
 		disk = fmt.Sprintf("%dMB", req.Disk)
@@ -103,7 +108,7 @@ func (s *ContainerService) Create(ctx context.Context, req *models.CreateContain
 	}
 	logger.Info("使用存储池: %s", storagePool)
 	
-	if err := s.lxcClient.CreateContainerWithConfig(ctx, req.Name, req.Image, storagePool, req.CPU, memory, disk, ingress, egress, req.AllowNesting, req.MemorySwap, req.Privileged, "", cpuAllowance, ioRead, ioWrite, req.ProcessesLimit); err != nil {
+	if err := s.lxcClient.CreateContainerWithConfig(ctx, req.Name, req.Image, storagePool, req.CPU, memory, memorySwap, disk, ingress, egress, req.AllowNesting, req.Privileged, "", cpuAllowance, ioRead, ioWrite, req.ProcessesLimit); err != nil {
 		return fmt.Errorf("创建容器失败: %v", err)
 	}
 	
@@ -230,7 +235,7 @@ func (s *ContainerService) Create(ctx context.Context, req *models.CreateContain
 		PrivateIPv6:  privateIPv6,
 		MacAddress:   macAddress,
 		AllowNesting: req.AllowNesting,
-		MemorySwap:   req.MemorySwap,
+		MemorySwap:   memorySwapMB,
 		Privileged:   req.Privileged,
 		Remark:       req.Remark,
 		LastReset:    time.Now(),
@@ -787,6 +792,7 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 
 	cpu := 0
 	memory := ""
+	memorySwap := ""
 	disk := ""
 	cpuAllowance := ""
 	ioRead := ""
@@ -803,6 +809,14 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 		memory = fmt.Sprintf("%dMB", *req.Memory)
 		dbUpdates["memory"] = *req.Memory
 		updated = append(updated, "memory")
+	}
+
+	if req.MemorySwap != nil {
+		memorySwapMB := int(*req.MemorySwap)
+		if memorySwapMB < 0 {
+			return nil, fmt.Errorf("Swap大小不能为负数")
+		}
+		memorySwap = fmt.Sprintf("%dMB", memorySwapMB)
 	}
 
 	if req.Disk != nil && *req.Disk >= container.Disk {
@@ -854,7 +868,7 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 		IOWrite:        ioWrite,
 		ProcessesLimit: processesLimit,
 		Privileged:     req.Privileged,
-		MemorySwap:     req.MemorySwap,
+		MemorySwap:     memorySwap,
 		AllowNesting:   req.AllowNesting,
 	}
 	if req.Ingress != nil && *req.Ingress >= 0 {
@@ -998,7 +1012,7 @@ func (s *ContainerService) UpdateConfig(ctx context.Context, name string, req *m
 	}
 
 	if req.MemorySwap != nil {
-		dbUpdates["memory_swap"] = *req.MemorySwap
+		dbUpdates["memory_swap"] = int(*req.MemorySwap)
 		updated = append(updated, "memory_swap")
 	}
 

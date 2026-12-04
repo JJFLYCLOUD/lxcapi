@@ -3,11 +3,32 @@ package ipv6
 import (
 	"fmt"
 	"lxcapi/pkg/logger"
+	"net/netip"
 	"os/exec"
 	"strings"
 )
 
+// NormalizeIPv6Addr 将 IPv6 地址/前缀规范化为 nft 实际打印的形式。
+// 例如 "::0/0" -> "::/0"，"240e:0:0::1" -> "240e::1"。
+func NormalizeIPv6Addr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+
+	if p, err := netip.ParsePrefix(addr); err == nil {
+		return p.Masked().String()
+	}
+	if a, err := netip.ParseAddr(addr); err == nil {
+		return a.String()
+	}
+
+	return addr
+}
+
 func (m *Manager) addPortDNAT(publicIP string, publicPort, publicPortEnd int, containerIP string, containerPort, containerPortEnd int, protocol, iface string) error {
+	publicIP = NormalizeIPv6Addr(publicIP)
+
 	var portRange, containerPortRange string
 	if publicPortEnd > 0 && publicPortEnd != publicPort {
 		portRange = fmt.Sprintf("%d-%d", publicPort, publicPortEnd)
@@ -45,6 +66,8 @@ func (m *Manager) addPortDNAT(publicIP string, publicPort, publicPortEnd int, co
 }
 
 func (m *Manager) removePortDNAT(publicIP string, publicPort, publicPortEnd int, containerIP string, containerPort, containerPortEnd int, protocol, iface string) error {
+	publicIP = NormalizeIPv6Addr(publicIP)
+
 	protos := []string{}
 	if protocol == "both" {
 		protos = []string{"tcp", "udp"}
@@ -95,6 +118,8 @@ func (m *Manager) removePortDNAT(publicIP string, publicPort, publicPortEnd int,
 }
 
 func (m *Manager) buildPortDNATMatchGroups(publicIP string, publicPort, publicPortEnd int, containerIP string, containerPort, containerPortEnd int, protocol, iface string, includeTarget bool) [][]string {
+	publicIP = NormalizeIPv6Addr(publicIP)
+
 	portRange := fmt.Sprintf("dport %d", publicPort)
 	if publicPortEnd > 0 && publicPortEnd != publicPort {
 		portRange = fmt.Sprintf("dport %d-%d", publicPort, publicPortEnd)

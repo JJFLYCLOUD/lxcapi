@@ -30,7 +30,7 @@ func MACFromState(state *ContainerState) string {
 	return ""
 }
 
-func (c *Client) CreateContainerWithConfig(ctx context.Context, name, image, storagePool string, cpu int, memory, disk, ingress, egress string, allowNesting, memorySwap, privileged bool, macAddress, cpuAllowance, ioRead, ioWrite string, processesLimit int) error {
+func (c *Client) CreateContainerWithConfig(ctx context.Context, name, image, storagePool string, cpu int, memory, memorySwap, disk, ingress, egress string, allowNesting bool, privileged bool, macAddress, cpuAllowance, ioRead, ioWrite string, processesLimit int) error {
 	logger.Info("创建容器: %s, 镜像: %s, 存储池: %s", name, image, storagePool)
 
 	config := map[string]interface{}{}
@@ -40,8 +40,10 @@ func (c *Client) CreateContainerWithConfig(ctx context.Context, name, image, sto
 	if memory != "" {
 		config["limits.memory"] = memory
 	}
+	if memorySwap != "" {
+		config["limits.memory.swap"] = memorySwap
+	}
 	config["security.nesting"] = fmt.Sprintf("%t", allowNesting)
-	config["limits.memory.swap"] = fmt.Sprintf("%t", memorySwap)
 	config["security.privileged"] = fmt.Sprintf("%t", privileged)
 	if cpuAllowance != "" {
 		config["limits.cpu.allowance"] = cpuAllowance
@@ -375,7 +377,7 @@ type ContainerResources struct {
 	IOWrite        string
 	ProcessesLimit int
 	Privileged     *bool
-	MemorySwap     *bool
+	MemorySwap     string
 	AllowNesting   *bool
 	Ingress        *int
 	Egress         *int
@@ -401,8 +403,8 @@ func (c *Client) UpdateContainerResources(ctx context.Context, name string, r Co
 	if r.Privileged != nil {
 		config["security.privileged"] = fmt.Sprintf("%t", *r.Privileged)
 	}
-	if r.MemorySwap != nil {
-		config["limits.memory.swap"] = fmt.Sprintf("%t", *r.MemorySwap)
+	if r.MemorySwap != "" {
+		config["limits.memory.swap"] = r.MemorySwap
 	}
 	if r.AllowNesting != nil {
 		config["security.nesting"] = fmt.Sprintf("%t", *r.AllowNesting)

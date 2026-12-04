@@ -55,6 +55,8 @@ func Init() error {
 	// 先将历史文本列 traffic_usage 迁移为数值列，再 AutoMigrate 对齐模型，
 	// 否则 GORM 对类型差异列的重建/变更可能失败或产生意外结果。
 	migrateLegacyTrafficUsage()
+	// memory_swap 由布尔开关改为 MB 数值，需在 AutoMigrate 前转换旧值。
+	migrateLegacyMemorySwap()
 
 	if err := DB.AutoMigrate(
 		&models.Container{},
@@ -131,6 +133,75 @@ func migrateLegacyTrafficUsage() {
 		if err := DB.Exec("ALTER TABLE containers RENAME COLUMN traffic_usage_new TO traffic_usage").Error; err != nil {
 			fmt.Printf("迁移 traffic_usage 列失败 (sqlite rename): %v\n", err)
 			return
+		}
+	}
+}
+
+// migrateLegacyMemorySwap 将旧的布尔型 memory_swap 转为 MB 数值。
+// 旧值 true/1 统一转换为 128MB，false/0 转为 0（禁用）。
+func migrateLegacyMemorySwap() {
+	if !DB.Migrator().HasTable(&models.Container{}) {
+		return
+	}
+	if !DB.Migrator().HasColumn(&models.Container{}, "memory_swap") {
+		return
+	}
+
+	types, err := DB.Migrator().ColumnTypes(&models.Container{})
+	if err != nil {
+		return
+	}
+
+	isBool := false
+	for _, t := range types {
+		if t.Name() != "memory_swap" {
+			continue
+		}
+		dt := strings.ToUpper(t.DatabaseTypeName())
+		if strings.Contains(dt, "BOOL") || strings.HasPrefix(dt, "TINYINT") || dt == "NUMERIC" {
+			isBool = true
+		}
+		break
+	}
+	if !isBool {
+		return
+	}
+
+	switch DB.Dialector.Name() {
+	case "mysql":
+		if err := DB.Exec("UPDATE containers SET memory_swap = CASE WHEN memory_swap <> 0 THEN 128 ELSE 0 END").Error; err != nil {
+			fmt.Printf("迁移 memory_swap 数据失败 (mysql): %v\n", err)
+			return
+		}
+		if err := DB.Exec("ALTER TABLE containers MODIFY COLUMN memory_swap BIGINT NOT NULL DEFAULT 0").Error; err != nil {
+			fmt.Printf("迁移 memory_swap 列失败 (mysql): %v\n", err)
+		}
+	case "postgres":
+		if err := DB.Exec("ALTER TABLE containers ALTER COLUMN memory_swap TYPE BIGINT USING (CASE WHEN memory_swap THEN 128 ELSE 0 END)").Error; err != nil {
+			fmt.Printf("迁移 memory_swap 列失败 (postgres): %v\n", err)
+			return
+		}
+		if err := DB.Exec("ALTER TABLE containers ALTER COLUMN memory_swap SET DEFAULT 0").Error; err != nil {
+			fmt.Printf("设置 memory_swap 默认值失败 (postgres): %v\n", err)
+		}
+	default:
+		if DB.Migrator().HasColumn(&models.Container{}, "memory_swap_new") {
+			_ = DB.Migrator().DropColumn(&models.Container{}, "memory_swap_new")
+		}
+		if err := DB.Exec("ALTER TABLE containers ADD COLUMN `memory_swap_new` INTEGER NOT NULL DEFAULT 0").Error; err != nil {
+			fmt.Printf("迁移 memory_swap 列失败 (sqlite add): %v\n", err)
+			return
+		}
+		if err := DB.Exec("UPDATE containers SET memory_swap_new = CASE WHEN memory_swap <> 0 THEN 128 ELSE 0 END").Error; err != nil {
+			fmt.Printf("迁移 memory_swap 数据失败 (sqlite): %v\n", err)
+			return
+		}
+		if err := DB.Exec("ALTER TABLE containers DROP COLUMN memory_swap").Error; err != nil {
+			fmt.Printf("迁移 memory_swap 列失败 (sqlite drop): %v\n", err)
+			return
+		}
+		if err := DB.Exec("ALTER TABLE containers RENAME COLUMN memory_swap_new TO memory_swap").Error; err != nil {
+			fmt.Printf("迁移 memory_swap 列失败 (sqlite rename): %v\n", err)
 		}
 	}
 }

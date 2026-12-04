@@ -197,6 +197,8 @@ func (s *PortMappingService) AllocateV6Mapping(ctx context.Context, containerNam
 		return nil, fmt.Errorf("必须指定公示IPv6")
 	}
 
+	forwardIP = ipv6.NormalizeIPv6Addr(forwardIP)
+
 	var container models.Container
 	if err := db.DB.Where("name = ?", containerName).First(&container).Error; err != nil {
 		return nil, fmt.Errorf("容器不存在: %v", err)

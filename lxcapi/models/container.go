@@ -1,12 +1,61 @@
 package models
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 )
 
 var containerNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
+
+// FlexInt 兼容整数和旧版布尔型 Swap 配置。
+// 旧版 true 表示开启 Swap，统一按 128MB 处理；false 表示禁用（0MB）。
+type FlexInt int
+
+func (f *FlexInt) UnmarshalJSON(data []byte) error {
+	raw := strings.ToLower(strings.TrimSpace(string(data)))
+	switch raw {
+	case "null", "":
+		*f = 0
+		return nil
+	case "true", `"true"`:
+		*f = 128
+		return nil
+	case "false", `"false"`:
+		*f = 0
+		return nil
+	}
+
+	var n int
+	if err := json.Unmarshal(data, &n); err == nil {
+		*f = FlexInt(n)
+		return nil
+	}
+
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("memory_swap 必须为整数或布尔值")
+	}
+
+	s = strings.TrimSpace(s)
+	switch strings.ToLower(s) {
+	case "true":
+		*f = 128
+		return nil
+	case "false", "":
+		*f = 0
+		return nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return fmt.Errorf("memory_swap 必须为整数或布尔值")
+	}
+	*f = FlexInt(n)
+	return nil
+}
 
 func ValidateContainerName(name string) error {
 	if len(name) == 0 {
@@ -43,7 +92,7 @@ type Container struct {
 	Remark       string `gorm:"size:20"`
 	
 	AllowNesting bool
-	MemorySwap   bool
+	MemorySwap   int `gorm:"not null;default:0"` // Swap大小，单位MB
 	Privileged   bool
 	
 	CPUAllowance    int
@@ -81,7 +130,7 @@ type CreateContainerRequest struct {
 	TrafficOverAction string `json:"traffic_over_action"`
 	TrafficOverLimitSpeed int `json:"traffic_over_limitspeed"`
 	AllowNesting    bool   `json:"allow_nesting"`
-	MemorySwap      bool   `json:"memory_swap"`
+	MemorySwap      FlexInt `json:"memory_swap"`
 	Privileged      bool   `json:"privileged"`
 	Remark          string `json:"remark"`
 	IPv4PoolLimit    int    `json:"ipv4_pool_limit"`
@@ -114,7 +163,7 @@ type UpdateContainerConfigRequest struct {
 	ReverseProxyLimit *int    `json:"reverse_proxy_limit"`
 	Remark            *string `json:"remark"`
 	Privileged        *bool   `json:"privileged"`
-	MemorySwap        *bool   `json:"memory_swap"`
+	MemorySwap        *FlexInt `json:"memory_swap"`
 	AllowNesting      *bool   `json:"allow_nesting"`
 }
 

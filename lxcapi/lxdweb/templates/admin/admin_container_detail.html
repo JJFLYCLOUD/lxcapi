@@ -599,7 +599,7 @@
                         <svg class="w-4 h-4 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z"></path></svg>
                         资源配置
                     </h4>
-                    <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
                         <div class="form-control">
                             <label class="label py-1"><span class="label-text text-xs">CPU核心数</span></label>
                             <input type="number" name="cpu" id="configCpu" min="1" class="input input-bordered input-sm w-full">
@@ -609,8 +609,36 @@
                             <input type="number" name="memory" id="configMemory" min="1" class="input input-bordered input-sm w-full">
                         </div>
                         <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">SWAP MB</span></label>
+                            <input type="number" name="memory_swap" id="configMemorySwap" min="0" placeholder="留空默认为0" class="input input-bordered input-sm w-full">
+                        </div>
+                        <div class="form-control">
                             <label class="label py-1"><span class="label-text text-xs">硬盘 MB <span class="text-orange-500">(只能扩容)</span></span></label>
                             <input type="number" name="disk" id="configDisk" min="1" class="input input-bordered input-sm w-full">
+                        </div>
+                    </div>
+                </div>
+                <div class="mb-4">
+                    <h4 class="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
+                        <svg class="w-4 h-4 text-cyan-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                        进阶配置
+                    </h4>
+                    <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                        <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">CPU限制 %</span></label>
+                            <input type="number" name="cpu_allowance" id="configCpuAllowance" min="1" max="100" class="input input-bordered input-sm w-full">
+                        </div>
+                        <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">I/O读 MB</span></label>
+                            <input type="number" name="io_read" id="configIoRead" min="0" class="input input-bordered input-sm w-full">
+                        </div>
+                        <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">I/O写 MB</span></label>
+                            <input type="number" name="io_write" id="configIoWrite" min="0" class="input input-bordered input-sm w-full">
+                        </div>
+                        <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">最大进程数</span></label>
+                            <input type="number" name="processes_limit" id="configProcesses" min="0" class="input input-bordered input-sm w-full">
                         </div>
                     </div>
                 </div>
@@ -678,30 +706,6 @@
                 </div>
                 <div class="mb-4">
                     <h4 class="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                        <svg class="w-4 h-4 text-cyan-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
-                        进阶配置
-                    </h4>
-                    <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-                        <div class="form-control">
-                            <label class="label py-1"><span class="label-text text-xs">CPU限制 %</span></label>
-                            <input type="number" name="cpu_allowance" id="configCpuAllowance" min="1" max="100" class="input input-bordered input-sm w-full">
-                        </div>
-                        <div class="form-control">
-                            <label class="label py-1"><span class="label-text text-xs">I/O读 MB</span></label>
-                            <input type="number" name="io_read" id="configIoRead" min="0" class="input input-bordered input-sm w-full">
-                        </div>
-                        <div class="form-control">
-                            <label class="label py-1"><span class="label-text text-xs">I/O写 MB</span></label>
-                            <input type="number" name="io_write" id="configIoWrite" min="0" class="input input-bordered input-sm w-full">
-                        </div>
-                        <div class="form-control">
-                            <label class="label py-1"><span class="label-text text-xs">最大进程数</span></label>
-                            <input type="number" name="processes_limit" id="configProcesses" min="0" class="input input-bordered input-sm w-full">
-                        </div>
-                    </div>
-                </div>
-                <div class="mb-4">
-                    <h4 class="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
                         <svg class="w-4 h-4 text-orange-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
                         特权配置
                     </h4>
@@ -710,12 +714,6 @@
                             <label class="label cursor-pointer py-2">
                                 <span class="label-text text-xs">嵌套虚拟化</span>
                                 <input type="checkbox" name="allow_nesting" id="configAllowNesting" class="toggle toggle-sm toggle-success">
-                            </label>
-                        </div>
-                        <div class="form-control">
-                            <label class="label cursor-pointer py-2">
-                                <span class="label-text text-xs">Swap开关</span>
-                                <input type="checkbox" name="memory_swap" id="configMemorySwap" class="toggle toggle-sm toggle-info">
                             </label>
                         </div>
                         <div class="form-control">
@@ -2501,7 +2499,7 @@
                         $('#configProcesses').val(d.processes_limit);
                         $('#configRemark').val(d.remark || '');
                         $('#configPrivileged').prop('checked', d.privileged || false);
-                        $('#configMemorySwap').prop('checked', d.memory_swap !== false);
+                        $('#configMemorySwap').val(d.memory_swap || '');
                         $('#configAllowNesting').prop('checked', d.allow_nesting || false);
                         document.getElementById('updateConfigModal').showModal();
                     } else {
@@ -2571,7 +2569,7 @@
                 data.remark = remarkVal;
             }
             const privileged = $('#configPrivileged').is(':checked');
-            const memorySwap = $('#configMemorySwap').is(':checked');
+            const memorySwap = parseInt($('#configMemorySwap').val()) || 0;
             const allowNesting = $('#configAllowNesting').is(':checked');
             data.privileged = privileged;
             data.memory_swap = memorySwap;

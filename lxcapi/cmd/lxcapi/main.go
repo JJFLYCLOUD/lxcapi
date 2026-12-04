@@ -325,6 +325,7 @@ func main() {
 		adminAPI.POST("/containers/:name/action", admin.ContainerAction)
 		adminAPI.GET("/containers/:name/config", admin.GetContainerConfig)
 		adminAPI.PUT("/containers/:name/config", admin.UpdateContainerConfig)
+		adminAPI.POST("/containers/batch-config", admin.BatchUpdateContainerConfig)
 		adminAPI.PUT("/containers/:name/remark", admin.UpdateContainerRemark)
 		adminAPI.POST("/containers/create", system.CreateContainer)
 		adminAPI.GET("/containers/:name/credential", admin.GetContainerCredential)

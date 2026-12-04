@@ -119,6 +119,7 @@
                     <button onclick="batchRestart()" class="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition">重启</button>
                     <button onclick="batchSuspend()" class="px-3 py-1.5 text-xs font-medium text-yellow-700 bg-yellow-50 hover:bg-yellow-100 border border-yellow-200 rounded transition">暂停</button>
                     <button onclick="batchUnsuspend()" class="px-3 py-1.5 text-xs font-medium text-green-700 bg-green-50 hover:bg-green-100 border border-green-200 rounded transition">恢复</button>
+                    <button onclick="showBatchConfigModal()" class="px-3 py-1.5 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition">批量更改</button>
                     <button onclick="showBatchDeleteModal()" class="px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition">批量删除</button>
                 </div>
             </div>
@@ -165,7 +166,7 @@
                             <label class="block text-sm font-medium text-gray-700 mb-1">备注</label>
                             <input type="text" name="remark" maxlength="20" style="max-width: 20ch;" class="input input-bordered input-sm outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="最多20个字符">
                         </div>
-                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">容器名称 <span class="text-red-500">*</span></label>
                                 <div class="flex gap-2">
@@ -201,7 +202,7 @@
                             </svg>
                             资源配置
                         </h3>
-                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">CPU核心数 <span class="text-red-500">*</span></label>
                                 <input type="number" name="cpu" required value="1" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
@@ -211,8 +212,39 @@
                                 <input type="number" name="memory" required value="256" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
                             </div>
                             <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">SWAP MB</label>
+                                <input type="number" name="memory_swap" min="0" placeholder="留空默认为0" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                            </div>
+                            <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">硬盘 MB <span class="text-red-500">*</span></label>
                                 <input type="number" name="disk" required value="1024" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="mb-6">
+                        <h3 class="text-lg font-semibold text-gray-800 mb-4 flex items-center gap-2">
+                            <svg class="w-5 h-5 text-cyan-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path>
+                            </svg>
+                            进阶配置
+                        </h3>
+                        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">CPU使用限制 %</label>
+                                <input type="number" name="cpu_allowance" value="20" min="1" max="100" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="留空不配置">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">I/O读取限制 MB</label>
+                                <input type="number" name="io_read" value="100" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="留空不配置">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">I/O写入限制 MB</label>
+                                <input type="number" name="io_write" value="50" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="留空不配置">
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-gray-700 mb-1">最大进程数</label>
+                                <input type="number" name="processes_limit" value="512" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="留空不配置">
                             </div>
                         </div>
                     </div>
@@ -289,47 +321,16 @@
 
                     <div class="mb-6">
                         <h3 class="text-lg font-semibold text-gray-800 mb-4 flex items-center gap-2">
-                            <svg class="w-5 h-5 text-cyan-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path>
-                            </svg>
-                            进阶配置
-                        </h3>
-                        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-1">CPU使用限制 %</label>
-                                <input type="number" name="cpu_allowance" value="20" min="1" max="100" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="留空不配置">
-                            </div>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-1">I/O读取限制 MB</label>
-                                <input type="number" name="io_read" value="100" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="留空不配置">
-                            </div>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-1">I/O写入限制 MB</label>
-                                <input type="number" name="io_write" value="50" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="留空不配置">
-                            </div>
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-1">最大进程数</label>
-                                <input type="number" name="processes_limit" value="512" min="1" class="input input-bordered input-sm w-full outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500" placeholder="留空不配置">
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="mb-6">
-                        <h3 class="text-lg font-semibold text-gray-800 mb-4 flex items-center gap-2">
                             <svg class="w-5 h-5 text-orange-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
                             </svg>
                             高级选项
                         </h3>
-                        <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div class="flex items-center gap-2">
                                 <input type="checkbox" name="allow_nesting" value="true" class="checkbox checkbox-sm">
                                 <label class="text-sm text-gray-700">启用嵌套虚拟化</label>
-                            </div>
-                            <div class="flex items-center gap-2">
-                                <input type="checkbox" name="memory_swap" value="true" checked class="checkbox checkbox-sm">
-                                <label class="text-sm text-gray-700">启用Swap虚拟内存</label>
                             </div>
                             <div class="flex items-center gap-2">
                                 <input type="checkbox" name="privileged" value="true" class="checkbox checkbox-sm">
@@ -854,6 +855,224 @@
             batchOperation(containers, 'resume', '恢复');
         }
 
+        // 批量更改配置：可动态增加多行，已选择的配置项在其他行中隐藏。
+        const BATCH_CONFIG_FIELDS = [
+            { key: 'cpu', label: 'CPU核心数', type: 'number', min: 1 },
+            { key: 'memory', label: '内存 (MB)', type: 'number', min: 1 },
+            { key: 'disk', label: '硬盘 (MB，只能扩容)', type: 'number', min: 1 },
+            { key: 'memory_swap', label: 'SWAP MB', type: 'number', min: 0 },
+            { key: 'ingress', label: '入站带宽 (Mbit)', type: 'number', min: 0 },
+            { key: 'egress', label: '出站带宽 (Mbit)', type: 'number', min: 0 },
+            { key: 'traffic_limit', label: '流量限制 (GB)', type: 'number', min: 0 },
+            { key: 'traffic_reset_cycle', label: '流量重置周期', type: 'select', options: [
+                { value: 'monthly', label: '按月' },
+                { value: 'daily', label: '按天' }
+            ] },
+            { key: 'traffic_over_action', label: '流量用尽后动作', type: 'select', options: [
+                { value: 'frozen', label: '暂停容器' },
+                { value: 'limited', label: '限速' }
+            ] },
+            { key: 'traffic_over_limitspeed', label: '用尽后限速 (Mbit)', type: 'number', min: 1 },
+            { key: 'ipv4_pool_limit', label: 'IPv4地址池', type: 'number', min: 0 },
+            { key: 'ipv4_mapping_limit', label: 'IPv4映射', type: 'number', min: 0 },
+            { key: 'ipv6_mapping_limit', label: 'IPv6映射', type: 'number', min: 0 },
+            { key: 'reverse_proxy_limit', label: '反向代理', type: 'number', min: 0 },
+            { key: 'cpu_allowance', label: 'CPU限制 (%)', type: 'number', min: 1, max: 100 },
+            { key: 'io_read', label: 'I/O读 (MB)', type: 'number', min: 0 },
+            { key: 'io_write', label: 'I/O写 (MB)', type: 'number', min: 0 },
+            { key: 'processes_limit', label: '最大进程数', type: 'number', min: 1 },
+            { key: 'allow_nesting', label: '嵌套虚拟化', type: 'select', boolean: true, options: [
+                { value: 'true', label: '启用' },
+                { value: 'false', label: '禁用' }
+            ] },
+            { key: 'privileged', label: '特权模式', type: 'select', boolean: true, options: [
+                { value: 'true', label: '启用' },
+                { value: 'false', label: '禁用' }
+            ] }
+        ];
+
+        function showBatchConfigModal() {
+            const names = getSelectedContainers();
+            if (names.length === 0) {
+                showToast('warning', '请先选择要修改的容器');
+                return;
+            }
+            $('#batchConfigCount').text(names.length);
+            $('#batchConfigRows').empty();
+            addBatchConfigRow();
+            document.getElementById('batchConfigModal').showModal();
+        }
+
+        function closeBatchConfigModal() {
+            const modal = document.getElementById('batchConfigModal');
+            if (modal && modal.open) {
+                modal.close();
+            }
+            $('#batchConfigRows').empty();
+            $('#batchConfigCount').text('0');
+        }
+
+        function addBatchConfigRow() {
+            const $row = $(`
+                <div class="batch-config-row flex items-center gap-2">
+                    <select class="select select-bordered select-sm flex-1 batch-field-select"></select>
+                    <div class="batch-value-wrap flex-1"></div>
+                    <button type="button" onclick="removeBatchConfigRow(this)" class="px-2 py-1.5 text-xs font-medium text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition whitespace-nowrap">删除</button>
+                </div>
+            `);
+            $('#batchConfigRows').append($row);
+            refreshBatchFieldOptions();
+            renderBatchValueInput($row);
+        }
+
+        function removeBatchConfigRow(btn) {
+            if ($('#batchConfigRows .batch-config-row').length <= 1) {
+                showToast('warning', '至少保留一行');
+                return;
+            }
+            $(btn).closest('.batch-config-row').remove();
+            refreshBatchFieldOptions();
+        }
+
+        function refreshBatchFieldOptions() {
+            const selects = $('#batchConfigRows .batch-field-select');
+            const used = new Set();
+            selects.each(function() {
+                const value = $(this).val();
+                if (value) used.add(value);
+            });
+
+            selects.each(function() {
+                const current = $(this).val();
+                const options = ['<option value="">请选择配置项</option>'];
+                BATCH_CONFIG_FIELDS.forEach(field => {
+                    // 当前行保留自己的选项，其他行已选择的配置项直接隐藏。
+                    if (field.key === current || !used.has(field.key)) {
+                        options.push(`<option value="${field.key}">${field.label}</option>`);
+                    }
+                });
+                $(this).html(options.join('')).val(current || '');
+            });
+        }
+
+        function renderBatchValueInput($row) {
+            const key = $row.find('.batch-field-select').val();
+            const $wrap = $row.find('.batch-value-wrap');
+            const meta = BATCH_CONFIG_FIELDS.find(field => field.key === key);
+
+            if (!meta) {
+                $wrap.html('<input type="text" class="input input-bordered input-sm w-full" placeholder="请先选择配置项" disabled>');
+                return;
+            }
+
+            if (meta.type === 'select') {
+                const options = meta.options.map(opt => `<option value="${opt.value}">${opt.label}</option>`).join('');
+                $wrap.html(`<select class="select select-bordered select-sm w-full batch-value-input">${options}</select>`);
+                return;
+            }
+
+            const min = meta.min !== undefined ? ` min="${meta.min}"` : '';
+            const max = meta.max !== undefined ? ` max="${meta.max}"` : '';
+            $wrap.html(`<input type="number" step="1"${min}${max} class="input input-bordered input-sm w-full batch-value-input" placeholder="请输入数值">`);
+        }
+
+        $(document).on('change', '#batchConfigRows .batch-field-select', function() {
+            const $row = $(this).closest('.batch-config-row');
+            refreshBatchFieldOptions();
+            renderBatchValueInput($row);
+        });
+
+        $(document).on('submit', '#batchConfigForm', function(e) {
+            e.preventDefault();
+
+            const names = getSelectedContainers();
+            if (names.length === 0) {
+                showToast('warning', '请先选择要修改的容器');
+                return;
+            }
+
+            const config = {};
+            let error = '';
+            $('#batchConfigRows .batch-config-row').each(function() {
+                const key = $(this).find('.batch-field-select').val();
+                if (!key) return;
+
+                const meta = BATCH_CONFIG_FIELDS.find(field => field.key === key);
+                if (!meta) return;
+
+                const raw = $(this).find('.batch-value-input').val();
+                if (raw === '' || raw === null || raw === undefined) {
+                    error = `请填写「${meta.label}」的值`;
+                    return false;
+                }
+
+                if (meta.type === 'select') {
+                    config[key] = meta.boolean ? raw === 'true' : raw;
+                    return;
+                }
+
+                const num = Number(raw);
+                if (!Number.isFinite(num) || !Number.isInteger(num)) {
+                    error = `「${meta.label}」必须为整数`;
+                    return false;
+                }
+                if (meta.min !== undefined && num < meta.min) {
+                    error = `「${meta.label}」不能小于 ${meta.min}`;
+                    return false;
+                }
+                if (meta.max !== undefined && num > meta.max) {
+                    error = `「${meta.label}」不能大于 ${meta.max}`;
+                    return false;
+                }
+                config[key] = num;
+            });
+
+            if (error) {
+                showToast('warning', error);
+                return;
+            }
+            if (Object.keys(config).length === 0) {
+                showToast('warning', '请至少选择一项要修改的配置');
+                return;
+            }
+
+            $('#batchConfigSubmitBtn').prop('disabled', true);
+            $.ajax({
+                url: '/api/admin/containers/batch-config',
+                type: 'POST',
+                contentType: 'application/json',
+                data: JSON.stringify({ names: names, config: config }),
+                success: function(result) {
+                    $('#batchConfigSubmitBtn').prop('disabled', false);
+                    if (result.code !== 200) {
+                        showToast('error', result.msg || '批量更改失败');
+                        return;
+                    }
+                    const data = result.data || {};
+                    if (data.failed > 0) {
+                        const failed = (data.results || []).filter(item => !item.success);
+                        const detail = failed.slice(0, 3)
+                            .map(item => `${item.name}：${item.message || '提交失败'}`)
+                            .join('；');
+                        showToast('warning', `已提交 ${data.submitted} 个，失败 ${data.failed} 个${detail ? '（' + detail + '）' : ''}`);
+                    } else {
+                        showToast('success', `已为 ${data.submitted} 个容器提交配置更新任务`);
+                    }
+                    closeBatchConfigModal();
+                    clearSelection();
+                    loadContainers();
+                },
+                error: function(xhr) {
+                    $('#batchConfigSubmitBtn').prop('disabled', false);
+                    let errorMsg = '批量更改失败';
+                    if (xhr.responseJSON && xhr.responseJSON.msg) {
+                        errorMsg = xhr.responseJSON.msg;
+                    }
+                    showToast('error', errorMsg);
+                }
+            });
+        });
+
         function deleteContainer(name) {
             if (!confirm(`确定要删除容器 ${name} 吗？此操作不可恢复！`)) return;
             
@@ -1043,15 +1262,15 @@
 
             const data = {
                 allow_nesting: false,
-                memory_swap: false,
+                memory_swap: 0,
                 privileged: false
             };
             
 
             formData.forEach(item => {
-                if (item.name === 'cpu' || item.name === 'memory' || item.name === 'disk' || item.name === 'ingress' || item.name === 'egress' || item.name === 'traffic_limit' || item.name === 'traffic_over_limitspeed' || item.name === 'ipv4_pool_limit' || item.name === 'ipv4_mapping_limit' || item.name === 'ipv6_mapping_limit' || item.name === 'reverse_proxy_limit' || item.name === 'cpu_allowance' || item.name === 'io_read' || item.name === 'io_write' || item.name === 'processes_limit') {
+                if (item.name === 'cpu' || item.name === 'memory' || item.name === 'memory_swap' || item.name === 'disk' || item.name === 'ingress' || item.name === 'egress' || item.name === 'traffic_limit' || item.name === 'traffic_over_limitspeed' || item.name === 'ipv4_pool_limit' || item.name === 'ipv4_mapping_limit' || item.name === 'ipv6_mapping_limit' || item.name === 'reverse_proxy_limit' || item.name === 'cpu_allowance' || item.name === 'io_read' || item.name === 'io_write' || item.name === 'processes_limit') {
                     data[item.name] = parseInt(item.value) || 0;
-                } else if (item.name === 'allow_nesting' || item.name === 'memory_swap' || item.name === 'privileged') {
+                } else if (item.name === 'allow_nesting' || item.name === 'privileged') {
                     data[item.name] = true; 
                 } else {
                     data[item.name] = item.value;
@@ -1231,7 +1450,7 @@
                         $('#configProcesses').val(d.processes_limit);
                         $('#configRemark').val(d.remark || '');
                         $('#configPrivileged').prop('checked', d.privileged || false).data('original', d.privileged || false);
-                        $('#configMemorySwap').prop('checked', d.memory_swap !== false).data('original', d.memory_swap !== false);
+                        $('#configMemorySwap').val(d.memory_swap || '').data('original', d.memory_swap || 0);
                         $('#configAllowNesting').prop('checked', d.allow_nesting || false).data('original', d.allow_nesting || false);
                         document.getElementById('updateConfigModal').showModal();
                     } else {
@@ -1292,8 +1511,8 @@
                 data.privileged = privileged;
             }
             
-            const memorySwap = $('#configMemorySwap').is(':checked');
-            const memorySwapOriginal = $('#configMemorySwap').data('original');
+            const memorySwap = parseInt($('#configMemorySwap').val()) || 0;
+            const memorySwapOriginal = parseInt($('#configMemorySwap').data('original')) || 0;
             if (memorySwap !== memorySwapOriginal) {
                 data.memory_swap = memorySwap;
             }
@@ -1384,7 +1603,7 @@
                         <svg class="w-4 h-4 text-green-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z"></path></svg>
                         资源配置
                     </h4>
-                    <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
                         <div class="form-control">
                             <label class="label py-1"><span class="label-text text-xs">CPU核心数</span></label>
                             <input type="number" name="cpu" id="configCpu" min="1" class="input input-bordered input-sm w-full">
@@ -1394,8 +1613,36 @@
                             <input type="number" name="memory" id="configMemory" min="1" class="input input-bordered input-sm w-full">
                         </div>
                         <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">SWAP MB</span></label>
+                            <input type="number" name="memory_swap" id="configMemorySwap" min="0" placeholder="留空默认为0" class="input input-bordered input-sm w-full">
+                        </div>
+                        <div class="form-control">
                             <label class="label py-1"><span class="label-text text-xs">硬盘 MB <span class="text-orange-500">(只能扩容)</span></span></label>
                             <input type="number" name="disk" id="configDisk" min="1" class="input input-bordered input-sm w-full">
+                        </div>
+                    </div>
+                </div>
+                <div class="mb-4">
+                    <h4 class="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
+                        <svg class="w-4 h-4 text-cyan-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                        进阶配置
+                    </h4>
+                    <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                        <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">CPU限制 %</span></label>
+                            <input type="number" name="cpu_allowance" id="configCpuAllowance" min="1" max="100" class="input input-bordered input-sm w-full">
+                        </div>
+                        <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">I/O读 MB</span></label>
+                            <input type="number" name="io_read" id="configIoRead" min="0" class="input input-bordered input-sm w-full">
+                        </div>
+                        <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">I/O写 MB</span></label>
+                            <input type="number" name="io_write" id="configIoWrite" min="0" class="input input-bordered input-sm w-full">
+                        </div>
+                        <div class="form-control">
+                            <label class="label py-1"><span class="label-text text-xs">最大进程数</span></label>
+                            <input type="number" name="processes_limit" id="configProcesses" min="0" class="input input-bordered input-sm w-full">
                         </div>
                     </div>
                 </div>
@@ -1464,43 +1711,15 @@
                 </div>
                 <div class="mb-4">
                     <h4 class="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                        <svg class="w-4 h-4 text-cyan-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
-                        进阶配置
-                    </h4>
-                    <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
-                        <div class="form-control">
-                            <label class="label py-1"><span class="label-text text-xs">CPU限制 %</span></label>
-                            <input type="number" name="cpu_allowance" id="configCpuAllowance" min="1" max="100" class="input input-bordered input-sm w-full">
-                        </div>
-                        <div class="form-control">
-                            <label class="label py-1"><span class="label-text text-xs">I/O读 MB</span></label>
-                            <input type="number" name="io_read" id="configIoRead" min="0" class="input input-bordered input-sm w-full">
-                        </div>
-                        <div class="form-control">
-                            <label class="label py-1"><span class="label-text text-xs">I/O写 MB</span></label>
-                            <input type="number" name="io_write" id="configIoWrite" min="0" class="input input-bordered input-sm w-full">
-                        </div>
-                        <div class="form-control">
-                            <label class="label py-1"><span class="label-text text-xs">最大进程数</span></label>
-                            <input type="number" name="processes_limit" id="configProcesses" min="0" class="input input-bordered input-sm w-full">
-                        </div>
-                    </div>
-                </div>
-                <div class="mb-4">
-                    <h4 class="text-sm font-semibold text-gray-800 mb-3 flex items-center gap-2">
                         <svg class="w-4 h-4 text-orange-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
                         </svg>
                         特权配置
                     </h4>
-                    <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                         <div class="flex items-center gap-2">
                             <input type="checkbox" name="allow_nesting" id="configAllowNesting" class="checkbox checkbox-sm">
                             <label class="text-sm text-gray-700">启用嵌套虚拟化</label>
-                        </div>
-                        <div class="flex items-center gap-2">
-                            <input type="checkbox" name="memory_swap" id="configMemorySwap" class="checkbox checkbox-sm">
-                            <label class="text-sm text-gray-700">启用Swap虚拟内存</label>
                         </div>
                         <div class="flex items-center gap-2">
                             <input type="checkbox" name="privileged" id="configPrivileged" class="checkbox checkbox-sm">
@@ -1513,6 +1732,39 @@
                     <button type="submit" class="px-3 py-1.5 text-sm font-medium text-gray-700 content-box hover:bg-gray-50 border border-gray-200 rounded-lg transition flex items-center gap-2">
                         <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
                         <span>确认更新</span>
+                    </button>
+                </div>
+            </form>
+        </div>
+        <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
+    </dialog>
+
+    <dialog id="batchConfigModal" class="modal">
+        <div class="modal-box max-w-2xl">
+            <h3 class="font-bold text-lg mb-4 flex items-center gap-2 text-teal-700">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
+                </svg>
+                批量更改配置 - 已选择 <span id="batchConfigCount" class="text-teal-600">0</span> 个容器
+            </h3>
+            <form id="batchConfigForm" class="space-y-4">
+                <div class="flex items-start gap-3 p-3 bg-teal-50 border border-teal-200 rounded-lg">
+                    <svg class="w-5 h-5 text-teal-600 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                    <span class="text-sm text-teal-800">只修改下方列出的配置，其他配置保持不变。磁盘只能扩容不能缩小。提交后会为每个容器创建配置更新任务，可在任务中心查看结果。</span>
+                </div>
+                <div class="flex items-center gap-2 px-1 text-xs text-gray-500">
+                    <span class="flex-1">配置项</span>
+                    <span class="flex-1">数值</span>
+                    <span class="w-14 text-center">操作</span>
+                </div>
+                <div id="batchConfigRows" class="space-y-2"></div>
+                <button type="button" onclick="addBatchConfigRow()" class="px-3 py-1.5 text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition">+ 添加一行</button>
+                <div class="modal-action pt-2">
+                    <button type="button" onclick="closeBatchConfigModal()" class="px-3 py-1.5 text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200 border border-gray-300 rounded transition">取消</button>
+                    <button type="submit" id="batchConfigSubmitBtn" class="px-3 py-1.5 text-sm font-medium text-white bg-teal-600 hover:bg-teal-700 border border-teal-600 rounded transition flex items-center gap-2">
+                        <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
+                        <span>提交更改</span>
                     </button>
                 </div>
             </form>

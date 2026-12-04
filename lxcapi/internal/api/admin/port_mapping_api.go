@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"lxcapi/internal/db"
+	"lxcapi/internal/ipv6"
 	"lxcapi/internal/service"
 	"lxcapi/models"
 	"lxcapi/pkg/logger"
@@ -462,12 +463,15 @@ func SaveNATConfig(c *gin.Context) {
 				return err
 			}
 			for _, config := range configs {
+				ip := ipv6.NormalizeIPv6Addr(config.IP)
 				displayIP := config.DisplayIP
 				if displayIP == "" {
-					displayIP = config.IP
+					displayIP = ip
 				}
+				displayIP = ipv6.NormalizeIPv6Addr(displayIP)
+
 				natConfig := models.NATConfigV6{
-					IP:        config.IP,
+					IP:        ip,
 					DisplayIP: displayIP,
 					Interface: config.Interface,
 					Protocol:  config.Protocol,

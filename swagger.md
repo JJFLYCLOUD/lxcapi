@@ -1845,7 +1845,8 @@
       "type": "integer"
     },
     "memory_swap": {
-      "type": "boolean"
+      "type": "integer",
+      "description": "Swap大小（MB），0表示禁用；兼容旧版布尔值 true=128MB、false=0MB"
     },
     "name": {
       "type": "string"
@@ -1929,7 +1930,8 @@
       "type": "integer"
     },
     "memory_swap": {
-      "type": "boolean"
+      "type": "integer",
+      "description": "Swap大小（MB），0表示禁用；兼容旧版布尔值 true=128MB、false=0MB"
     },
     "privileged": {
       "type": "boolean"

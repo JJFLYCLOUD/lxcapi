@@ -25,11 +25,26 @@ function lxcapiserver_IsAlreadyRunning($message)
         || strpos($message, '已运行') !== false;
 }
 
+// 解析 Swap 大小（MB）。兼容旧版下拉框的 true/false 配置值。
+function lxcapiserver_ParseSwap($value)
+{
+    $value = trim((string)$value);
+
+    if ($value === 'true') {
+        return 128;
+    }
+    if ($value === 'false') {
+        return 0;
+    }
+
+    return (int)$value;
+}
+
 function lxcapiserver_MetaData()
 {
     return [
         'DisplayName' => '魔方财务-LxcAPI对接插件',
-        'APIVersion'  => 'v2.4.5'
+        'APIVersion'  => 'v2.4.6'
     ];
 }
 
@@ -180,12 +195,11 @@ function lxcapiserver_ConfigOptions()
             'options'     => ['true' => '启用', 'false' => '禁用'],
         ],
         'memory_swap' => [
-            'type'        => 'dropdown',
-            'name'        => 'Swap开关',
-            'description' => '虚拟内存开关',
-            'default'     => 'true',
+            'type'        => 'text',
+            'name'        => 'Swap大小',
+            'description' => 'Swap大小，单位：MB，0表示禁用',
+            'default'     => '512',
             'key'         => 'memory_swap',
-            'options'     => ['true' => '启用', 'false' => '禁用'],
         ],
         'privileged' => [
             'type'        => 'dropdown',
@@ -349,7 +363,7 @@ function lxcapiserver_CreateAccount($params)
         'traffic_over_action' => $configoptions['traffic_over_action'] ?? 'frozen',
         'traffic_over_limitspeed' => (int)($configoptions['traffic_over_limitspeed'] ?? 1),
         'allow_nesting' => ($configoptions['allow_nesting'] ?? 'false') === 'true',
-        'memory_swap' => ($configoptions['memory_swap'] ?? 'true') === 'true',
+        'memory_swap' => lxcapiserver_ParseSwap($configoptions['memory_swap'] ?? 0),
         'privileged' => ($configoptions['privileged'] ?? 'false') === 'true',
         'cpu_allowance' => (int)($configoptions['cpu_allowance'] ?? 20),
         'io_read' => (int)($configoptions['io_read'] ?? 100),
@@ -987,7 +1001,7 @@ function lxcapiserver_ChangePackage($params)
         $requestData['allow_nesting'] = $configoptions['allow_nesting'] === 'true';
     }
     if (isset($configoptions['memory_swap'])) {
-        $requestData['memory_swap'] = $configoptions['memory_swap'] === 'true';
+        $requestData['memory_swap'] = lxcapiserver_ParseSwap($configoptions['memory_swap']);
     }
     if (isset($configoptions['privileged'])) {
         $requestData['privileged'] = $configoptions['privileged'] === 'true';

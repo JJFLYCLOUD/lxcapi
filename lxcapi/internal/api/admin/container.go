@@ -10,6 +10,7 @@ import (
 	"lxcapi/models"
 	"lxcapi/pkg/logger"
 	"lxcapi/pkg/response"
+	"strings"
 )
 
 // ListContainers 获取容器列表
@@ -347,6 +348,114 @@ func UpdateContainerConfig(c *gin.Context) {
 		"task_id": task.ID,
 		"message": "配置更新任务已提交",
 	})
+}
+
+// BatchUpdateContainerConfig 批量更新多个容器的配置
+// 只更新请求中出现的字段，未出现的字段保持原样。
+func BatchUpdateContainerConfig(c *gin.Context) {
+	var req struct {
+		Names  []string                            `json:"names"`
+		Config models.UpdateContainerConfigRequest `json:"config"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, 400, "参数错误: "+err.Error())
+		return
+	}
+
+	names := make([]string, 0, len(req.Names))
+	seen := make(map[string]struct{}, len(req.Names))
+	for _, name := range req.Names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		response.Error(c, 400, "请先选择要修改的容器")
+		return
+	}
+	if len(names) > 1000 {
+		response.Error(c, 400, "一次最多批量修改 1000 个容器")
+		return
+	}
+	if isEmptyUpdateConfig(&req.Config) {
+		response.Error(c, 400, "请至少选择一项要修改的配置")
+		return
+	}
+
+	svc := service.NewContainerService()
+	type batchResult struct {
+		Name    string `json:"name"`
+		Success bool   `json:"success"`
+		TaskID  uint   `json:"task_id,omitempty"`
+		Message string `json:"message,omitempty"`
+	}
+
+	results := make([]batchResult, 0, len(names))
+	submitted := 0
+	for _, rawName := range names {
+		containerName := rawName
+		if _, err := svc.Get(containerName); err != nil {
+			results = append(results, batchResult{Name: containerName, Message: "容器不存在"})
+			continue
+		}
+
+		// 每个任务使用独立的配置副本，避免闭包共享同一份请求数据。
+		config := req.Config
+		params := map[string]interface{}{
+			"container_name": containerName,
+			"config":         config,
+		}
+		task, err := executor.CreateTask(containerName, "update_config", params, func(ctx context.Context) error {
+			_, err := svc.UpdateConfig(ctx, containerName, &config)
+			return err
+		})
+		if err != nil {
+			results = append(results, batchResult{Name: containerName, Message: err.Error()})
+			continue
+		}
+
+		submitted++
+		results = append(results, batchResult{Name: containerName, Success: true, TaskID: task.ID})
+	}
+
+	logger.OK("批量配置更新: 共 %d 个容器, 已提交 %d 个", len(names), submitted)
+	response.Success(c, gin.H{
+		"total":     len(names),
+		"submitted": submitted,
+		"failed":    len(names) - submitted,
+		"results":   results,
+	})
+}
+
+// isEmptyUpdateConfig 判断批量更新请求中是否没有任何配置项。
+func isEmptyUpdateConfig(req *models.UpdateContainerConfigRequest) bool {
+	return req.CPU == nil &&
+		req.Memory == nil &&
+		req.Disk == nil &&
+		req.Ingress == nil &&
+		req.Egress == nil &&
+		req.CPUAllowance == nil &&
+		req.IORead == nil &&
+		req.IOWrite == nil &&
+		req.ProcessesLimit == nil &&
+		req.TrafficLimit == nil &&
+		req.TrafficResetCycle == nil &&
+		req.TrafficOverAction == nil &&
+		req.TrafficOverLimitSpeed == nil &&
+		req.IPv4PoolLimit == nil &&
+		req.IPv4MappingLimit == nil &&
+		req.IPv6MappingLimit == nil &&
+		req.ReverseProxyLimit == nil &&
+		req.Remark == nil &&
+		req.Privileged == nil &&
+		req.MemorySwap == nil &&
+		req.AllowNesting == nil
 }
 
 // GetContainerIP 获取容器IP
