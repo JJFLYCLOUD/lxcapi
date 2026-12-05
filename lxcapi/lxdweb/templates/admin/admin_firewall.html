@@ -292,7 +292,7 @@
                 <div class="grid grid-cols-2 gap-3">
                     <div class="form-control">
                         <label class="label py-1"><span class="label-text text-xs">规则名称</span></label>
-                        <input type="text" id="drName" class="input input-bordered input-sm" placeholder="如 direct-cn" required>
+                        <input type="text" id="drName" class="input input-bordered input-sm" placeholder="如 cn-route" required>
                     </div>
                     <div class="form-control">
                         <label class="label py-1"><span class="label-text text-xs">优先级（数字小优先）</span></label>
@@ -308,7 +308,6 @@
                         <label class="label py-1"><span class="label-text text-xs">动作</span></label>
                         <select id="drAction" class="select select-bordered select-sm">
                             <option value="route">路由（TPROXY）</option>
-                            <option value="direct">直连</option>
                             <option value="block">封锁</option>
                         </select>
                     </div>
@@ -696,6 +695,8 @@ function showDomainRouteModal(id) {
         $('#drPriority').val(r.priority);
         $('#drDomains').val(domainListText(r.domains));
         $('#drAction').val(r.action);
+        // 兼容历史 direct 记录：该动作已下线，编辑时回退为路由
+        if (!$('#drAction').val()) $('#drAction').val('route');
         $('#drIPFamily').val(r.ip_family);
         $('#drInterface').val(r.interface);
         $('#drEnabled').prop('checked', r.enabled);
