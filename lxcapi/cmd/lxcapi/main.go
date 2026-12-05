@@ -85,18 +85,10 @@ func main() {
 		logger.Error("IPv6管理器初始化失败: %v", err)
 	}
 
-	// 防火墙初始化（需 IPv4/IPv6 网络组件已就绪）
-	if cfg.Firewall.Enable {
-		fwCfg := cfg.Firewall
-		if err := firewall.InitManagerFull(
-			fwCfg.BridgeIface,
-			fwCfg.ChnRoutesV4URL, fwCfg.ChnRoutesV6URL,
-			fwCfg.EnableEgress,
-		); err != nil {
-			logger.Error("防火墙初始化失败: %v", err)
-		}
-	} else {
-		logger.Info("防火墙已禁用（config.yaml firewall.enable: false）")
+	// 防火墙初始化（需 IPv4/IPv6 网络组件已就绪）。
+	// 配置全部来自数据库，总开关可在管理面板实时切换。
+	if err := firewall.InitManager(); err != nil {
+		logger.Error("防火墙初始化失败: %v", err)
 	}
 
 	var portMappingV4Count int64

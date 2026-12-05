@@ -17,7 +17,12 @@ import (
 func GetFirewallSettings(c *gin.Context) {
 	fw := firewall.GlobalManager
 	if fw == nil {
-		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		// manager 未初始化（极少发生），直接读库
+		var s models.FirewallSettings
+		if err := db.DB.First(&s).Error; err != nil {
+			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, BridgeIface: "incusbr0"}
+		}
+		response.Success(c, s)
 		return
 	}
 	response.Success(c, fw.GetSettings())
@@ -25,23 +30,41 @@ func GetFirewallSettings(c *gin.Context) {
 
 // PutFirewallSettings PUT /api/admin/firewall/settings
 func PutFirewallSettings(c *gin.Context) {
-	fw := firewall.GlobalManager
-	if fw == nil {
-		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
-		return
-	}
 	var req struct {
-		EnableFETV4      *bool `json:"enable_fet_v4"`
-		EnableFETV6      *bool `json:"enable_fet_v6"`
-		FETBlockMinutes  *int  `json:"fet_block_minutes"`
-		EnableProxyBlock *bool `json:"enable_proxy_block"`
+		Enable           *bool   `json:"enable"`
+		BridgeIface      *string `json:"bridge_iface"`
+		EnableEgress     *bool   `json:"enable_egress"`
+		EnableFETV4      *bool   `json:"enable_fet_v4"`
+		EnableFETV6      *bool   `json:"enable_fet_v6"`
+		FETBlockMinutes  *int    `json:"fet_block_minutes"`
+		EnableProxyBlock *bool   `json:"enable_proxy_block"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	s := fw.GetSettings()
+
+	fw := firewall.GlobalManager
+	var s models.FirewallSettings
+	if fw != nil {
+		s = fw.GetSettings()
+	} else {
+		// fallback：直接读库（manager 未初始化时）
+		if err := db.DB.First(&s).Error; err != nil {
+			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, BridgeIface: "incusbr0"}
+		}
+	}
+
 	s.ID = 1
+	if req.Enable != nil {
+		s.Enable = *req.Enable
+	}
+	if req.BridgeIface != nil {
+		s.BridgeIface = *req.BridgeIface
+	}
+	if req.EnableEgress != nil {
+		s.EnableEgress = *req.EnableEgress
+	}
 	if req.EnableFETV4 != nil {
 		s.EnableFETV4 = *req.EnableFETV4
 	}
@@ -54,11 +77,21 @@ func PutFirewallSettings(c *gin.Context) {
 	if req.EnableProxyBlock != nil {
 		s.EnableProxyBlock = *req.EnableProxyBlock
 	}
-	if err := fw.ApplySettings(s); err != nil {
-		response.Error(c, http.StatusInternalServerError, "保存失败: "+err.Error())
-		return
+
+	if fw != nil {
+		if err := fw.ApplySettings(s); err != nil {
+			response.Error(c, http.StatusInternalServerError, "保存失败: "+err.Error())
+			return
+		}
+		response.Success(c, fw.GetSettings())
+	} else {
+		// manager 未初始化，直接写库
+		if err := db.DB.Save(&s).Error; err != nil {
+			response.Error(c, http.StatusInternalServerError, "保存失败: "+err.Error())
+			return
+		}
+		response.Success(c, s)
 	}
-	response.Success(c, fw.GetSettings())
 }
 
 // --- Domain Routes ---
@@ -279,7 +312,6 @@ func UpdateChnRoutes(c *gin.Context) {
 	}
 	go func() {
 		if err := fw.UpdateCNIPSet(req.V4URL, req.V6URL); err != nil {
-			// 后台任务，错误仅记录，不影响 HTTP 响应
 			_ = err
 		}
 	}()
@@ -288,10 +320,11 @@ func UpdateChnRoutes(c *gin.Context) {
 
 // GetBlockedPorts GET /api/admin/firewall/blocked-ports
 // 返回当前因 FET 命中而被封锁的端口及到期时间。
+// 防火墙未启用时返回空列表（不报错），前端据此判断总开关状态。
 func GetBlockedPorts(c *gin.Context) {
 	fw := firewall.GlobalManager
 	if fw == nil {
-		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		response.Success(c, []interface{}{})
 		return
 	}
 	ports := fw.PausedPorts()

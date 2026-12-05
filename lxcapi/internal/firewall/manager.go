@@ -35,6 +35,7 @@ type Manager struct {
 	chnV4URL     string
 	chnV6URL     string
 	enableEgress bool
+	running      bool // 运行时是否已启动
 
 	// 当前生效的检测设置（来自 firewall_settings 单行表）
 	settings models.FirewallSettings
@@ -51,12 +52,12 @@ var GlobalManager *Manager
 
 // InitManager initialises the firewall subsystem and starts all engines.
 // Call after ipv4/ipv6 managers have been initialised.
-func InitManager(bridgeIface string, enableEgress bool) error {
-	return InitManagerFull(bridgeIface, "", "", enableEgress)
-}
-
-// InitManagerFull is the full constructor used when chnroutes2 URLs are configured.
-func InitManagerFull(bridgeIface, chnV4URL, chnV6URL string, enableEgress bool) error {
+// InitManager 初始化防火墙管理器。配置全部来自数据库 firewall_settings 表，
+// 不再依赖 config.yaml。总开关（settings.Enable）决定是否启动 nftables/NFQUEUE 运行时。
+// 管理器实例始终创建，以便管理面板在防火墙停用时也能读写设置。
+func InitManager() error {
+	// Custom CNIP source URLs previously saved via the admin panel.
+	chnV4URL, chnV6URL, _ := loadChnURLs()
 	if chnV4URL == "" {
 		chnV4URL = DefaultChnV4URL
 	}
@@ -64,28 +65,47 @@ func InitManagerFull(bridgeIface, chnV4URL, chnV6URL string, enableEgress bool) 
 		chnV6URL = DefaultChnV6URL
 	}
 
-	// Custom CNIP source URLs previously saved via the admin panel take
-	// precedence over defaults (but not over config.yaml explicit values).
-	if chnV4URL == DefaultChnV4URL || chnV6URL == DefaultChnV6URL {
-		if savedV4, savedV6, ok := loadChnURLs(); ok {
-			if chnV4URL == DefaultChnV4URL && savedV4 != "" {
-				chnV4URL = savedV4
-			}
-			if chnV6URL == DefaultChnV6URL && savedV6 != "" {
-				chnV6URL = savedV6
-			}
+	// 先加载（或创建默认）设置行
+	var s models.FirewallSettings
+	if err := db.DB.First(&s).Error; err != nil {
+		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, BridgeIface: "incusbr0"}
+		if err := db.DB.Create(&s).Error; err != nil {
+			return fmt.Errorf("防火墙设置初始化失败: %w", err)
 		}
+	}
+	if s.BridgeIface == "" {
+		s.BridgeIface = "incusbr0"
 	}
 
 	m := &Manager{
-		bridgeIface:  bridgeIface,
 		chnV4URL:     chnV4URL,
 		chnV6URL:     chnV6URL,
-		enableEgress: enableEgress,
+		settings:     s,
 		portHandles:  make(map[int][]string),
 		portProtocol: make(map[int]string),
 		pausedPorts:  make(map[int]time.Time),
 	}
+	GlobalManager = m
+
+	if s.Enable {
+		if err := m.startRuntime(); err != nil {
+			return err
+		}
+	} else {
+		logger.Info("防火墙未启用（可在管理面板开启）")
+	}
+	return nil
+}
+
+// startRuntime 启动全部防火墙子系统（nftables、NFQUEUE 引擎、出站代理）。
+// 由 settings.Enable 驱动，可在运行期通过 ApplySettings 热启停。
+func (m *Manager) startRuntime() error {
+	m.mu.RLock()
+	s := m.settings
+	m.mu.RUnlock()
+
+	m.bridgeIface = s.BridgeIface
+	m.enableEgress = s.EnableEgress
 
 	// 1. Build nftables lxcfilter table (flush then recreate)
 	FlushNftFilterTable()
@@ -113,85 +133,118 @@ func InitManagerFull(bridgeIface, chnV4URL, chnV6URL string, enableEgress bool) 
 	engine.SetFETHitCallback(func(port int) {
 		m.onFETHit(port)
 	})
+	m.mu.Lock()
 	m.ingressEngine = engine
+	m.mu.Unlock()
 
-	// 4. Load FirewallSettings and sync ingress rules from port mappings
-	var s models.FirewallSettings
-	if err := db.DB.First(&s).Error; err != nil {
-		// No row yet — create default row (ID=1)
-		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2}
-		db.DB.Create(&s)
-	}
-	m.settings = s
 	engine.SetFlags(s.EnableFETV4 || s.EnableFETV6, s.EnableProxyBlock)
 	if err := m.SyncPortsFromMappings(); err != nil {
 		logger.Warn("防火墙入站规则加载失败: %v", err)
 	}
 
-	// 5. Sync blocked CIDRs
+	// 4. Sync blocked CIDRs
 	if err := m.reloadBlockedCIDRs(); err != nil {
 		logger.Warn("防火墙封锁名单加载失败: %v", err)
 	}
 
-	// 6. Start ingress NFQUEUE engine
+	// 5. Start ingress NFQUEUE engine
 	if err := engine.Start(); err != nil {
 		logger.Warn("防火墙 NFQUEUE 引擎启动失败（需 Linux + CAP_NET_ADMIN）: %v", err)
 	}
 
-	// 7. Start cleanup goroutine (restores paused ports after block window expires)
+	// 6. Start cleanup goroutine (restores paused ports after block window expires)
 	go m.pausedPortCleanup()
 
-	// 8. Egress proxy (optional)
-	if enableEgress {
-		router := egress.NewRouter()
-		m.egressRouter = router
-		if err := m.reloadEgressRoutes(); err != nil {
-			logger.Warn("防火墙出站路由加载失败: %v", err)
-		}
-
-		if err := SetupTProxyPolicyRoute(); err != nil {
-			logger.Warn("TPROXY 策略路由配置失败: %v", err)
-		}
-		if bridgeIface != "" {
-			if err := AddTProxyEgressRule(bridgeIface); err != nil {
-				logger.Warn("TPROXY nftables 规则添加失败: %v", err)
-			}
-		}
-
-		proxy := egress.NewServer(router)
-		if err := proxy.Start(); err != nil {
-			logger.Warn("防火墙出站代理启动失败: %v", err)
-		} else {
-			m.egressProxy = proxy
-		}
+	// 7. Egress proxy (optional)
+	if s.EnableEgress {
+		m.startEgress()
 	}
 
-	GlobalManager = m
-	logger.OK("防火墙管理器初始化完成")
+	m.mu.Lock()
+	m.running = true
+	m.mu.Unlock()
+	logger.OK("防火墙运行时已启动")
 	return nil
 }
 
-// Stop shuts down all firewall subsystems and cleans up nftables.
-func (m *Manager) Stop() {
-	if m.ingressEngine != nil {
-		m.ingressEngine.Stop()
+// startEgress 启动出站域名分流（TPROXY + 代理服务器）。
+func (m *Manager) startEgress() {
+	router := egress.NewRouter()
+	m.egressRouter = router
+	if err := m.reloadEgressRoutes(); err != nil {
+		logger.Warn("防火墙出站路由加载失败: %v", err)
 	}
-	if m.egressProxy != nil {
-		m.egressProxy.Stop()
+
+	if err := SetupTProxyPolicyRoute(); err != nil {
+		logger.Warn("TPROXY 策略路由配置失败: %v", err)
+	}
+	if m.bridgeIface != "" {
+		if err := AddTProxyEgressRule(m.bridgeIface); err != nil {
+			logger.Warn("TPROXY nftables 规则添加失败: %v", err)
+		}
+	}
+
+	proxy := egress.NewServer(router)
+	if err := proxy.Start(); err != nil {
+		logger.Warn("防火墙出站代理启动失败: %v", err)
+	} else {
+		m.egressProxy = proxy
+	}
+}
+
+// stopRuntime 停止全部防火墙子系统并清理 nftables 规则。
+func (m *Manager) stopRuntime() {
+	m.mu.Lock()
+	engine := m.ingressEngine
+	proxy := m.egressProxy
+	m.ingressEngine = nil
+	m.egressProxy = nil
+	m.egressRouter = nil
+	m.running = false
+	// 清空运行期端口句柄与暂停记录
+	m.portHandles = make(map[int][]string)
+	m.portProtocol = make(map[int]string)
+	m.pausedPorts = make(map[int]time.Time)
+	m.mu.Unlock()
+
+	if engine != nil {
+		engine.Stop()
+	}
+	if proxy != nil {
+		proxy.Stop()
 	}
 	CleanupTProxyPolicyRoute()
 	FlushNftFilterTable()
+	logger.OK("防火墙运行时已停止")
+}
+
+// runningNow 返回防火墙运行时是否处于启动状态。
+func (m *Manager) runningNow() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.running
+}
+
+// Stop 关闭防火墙所有子系统并清理 nftables。由进程退出时调用。
+func (m *Manager) Stop() {
+	m.stopRuntime()
 }
 
 // ReloadAll re-reads all rules from the database and rebuilds nftables rules.
 func (m *Manager) ReloadAll() {
+	if !m.runningNow() {
+		return
+	}
 	if err := m.SyncPortsFromMappings(); err != nil {
 		logger.Warn("防火墙入站规则重载失败: %v", err)
 	}
 	if err := m.reloadBlockedCIDRs(); err != nil {
 		logger.Warn("防火墙封锁名单重载失败: %v", err)
 	}
-	if m.enableEgress {
+	m.mu.RLock()
+	egressOn := m.enableEgress
+	m.mu.RUnlock()
+	if egressOn {
 		if err := m.reloadEgressRoutes(); err != nil {
 			logger.Warn("防火墙出站路由重载失败: %v", err)
 		}
@@ -280,19 +333,38 @@ func (m *Manager) SyncPortsFromMappings() error {
 	return nil
 }
 
-// ApplySettings 保存新设置并热更新引擎 flag 和 NFQUEUE 规则。
-// 由 admin settings API 调用；防火墙无需重启。
+// ApplySettings 保存新设置、热更新引擎 flag 及 NFQUEUE 规则。
+// 若 Enable 状态发生变化，同步启动或停止运行时。
 func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	if s.FETBlockMinutes <= 0 {
 		s.FETBlockMinutes = 2
 	}
+	if s.BridgeIface == "" {
+		s.BridgeIface = "incusbr0"
+	}
 	if err := db.DB.Save(&s).Error; err != nil {
 		return err
 	}
+	wasRunning := m.runningNow()
 	m.mu.Lock()
 	m.settings = s
 	m.mu.Unlock()
-	return m.SyncPortsFromMappings()
+
+	switch {
+	case s.Enable && !wasRunning:
+		// 总开关从 off 切到 on：启动运行时
+		return m.startRuntime()
+	case !s.Enable && wasRunning:
+		// 总开关从 on 切到 off：停止运行时
+		m.stopRuntime()
+		return nil
+	case s.Enable && wasRunning:
+		// 运行时已在线：热更新端口/flag
+		return m.SyncPortsFromMappings()
+	default:
+		// 未启用且未运行：仅写库，不做运行时操作
+		return nil
+	}
 }
 
 // GetSettings 返回当前生效的检测设置。

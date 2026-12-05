@@ -111,7 +111,36 @@
                     </h2>
                 </div>
                 <div class="space-y-3">
-                    <!-- FET v4 -->
+                    <!-- 总开关 -->
+                    <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+                        <div>
+                            <div class="text-xs font-medium text-gray-700">防火墙总开关</div>
+                            <div class="text-xs text-gray-400">开启后初始化 nftables/NFQUEUE 运行时，关闭后清理所有规则</div>
+                        </div>
+                        <input type="checkbox" id="toggleEnable" class="toggle toggle-sm toggle-success"
+                            onchange="saveSetting('enable', this.checked, this)">
+                    </div>
+                    <!-- Bridge 接口 -->
+                    <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+                        <div>
+                            <div class="text-xs font-medium text-gray-700">Bridge 网卡名</div>
+                            <div class="text-xs text-gray-400">TPROXY 出站规则绑定的 LXC bridge（如 incusbr0）</div>
+                        </div>
+                        <div class="flex items-center gap-1">
+                            <input type="text" id="inputBridgeIface" placeholder="incusbr0"
+                                class="input input-bordered input-xs w-28 text-center"
+                                onkeydown="if(event.key==='Enter')saveBridgeIface()" onblur="saveBridgeIface()">
+                        </div>
+                    </div>
+                    <!-- 出站分流 -->
+                    <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+                        <div>
+                            <div class="text-xs font-medium text-gray-700">出站域名分流（TPROXY）</div>
+                            <div class="text-xs text-gray-400">按域名路由表对容器出站流量透明分流</div>
+                        </div>
+                        <input type="checkbox" id="toggleEgress" class="toggle toggle-sm toggle-secondary"
+                            onchange="saveSetting('enable_egress', this.checked, this)">
+                    </div>
                     <div class="flex items-center justify-between">
                         <div>
                             <div class="text-xs font-medium text-gray-700">FET 检测（IPv4 映射端口）</div>
@@ -322,15 +351,33 @@ function loadFirewallSettings() {
     $.get('/api/admin/firewall/settings', function(res) {
         if (res.code !== 200) return;
         const s = res.data;
+        // 总开关
+        const enabled = s.enable;
+        $('#stat-enabled')
+            .text(enabled ? '运行中' : '已禁用')
+            .removeClass('text-gray-400 text-green-600 text-red-500')
+            .addClass(enabled ? 'text-green-600' : 'text-red-500');
+        // 防火墙启用/禁用 toggle（若有）
+        if ($('#toggleEnable').length) {
+            $('#toggleEnable').prop('checked', enabled);
+        }
+        // 基础配置
+        if ($('#inputBridgeIface').length) {
+            $('#inputBridgeIface').val(s.bridge_iface || 'incusbr0');
+        }
+        if ($('#toggleEgress').length) {
+            $('#toggleEgress').prop('checked', s.enable_egress);
+        }
+        // 检测子开关
         $('#toggleFETV4').prop('checked', s.enable_fet_v4);
         $('#toggleFETV6').prop('checked', s.enable_fet_v6);
         $('#toggleProxyBlock').prop('checked', s.enable_proxy_block);
         $('#inputBlockMinutes').val(s.fet_block_minutes || 2);
-        // 更新统计：显示受检测的端口数（由后端推断）
+        // 检测状态统计
         const anyOn = s.enable_fet_v4 || s.enable_fet_v6 || s.enable_proxy_block;
         $('#detectedPortsCount').text(anyOn ? '已启用' : '已关闭');
-        const statLabel = anyOn ? '已启用' : '已关闭';
-        $('#stat-port-rules').text(statLabel).removeClass('text-gray-400 text-blue-600 text-green-600')
+        $('#stat-port-rules').text(anyOn ? '已启用' : '已关闭')
+            .removeClass('text-gray-400 text-green-600')
             .addClass(anyOn ? 'text-green-600' : 'text-gray-400');
     });
 }
@@ -377,17 +424,29 @@ function saveBlockMinutes() {
     });
 }
 
+function saveBridgeIface() {
+    const val = $.trim($('#inputBridgeIface').val());
+    if (!val) { toast('error', '网卡名不能为空'); return; }
+    $.ajax({
+        url: '/api/admin/firewall/settings',
+        method: 'PUT',
+        contentType: 'application/json',
+        data: JSON.stringify({ bridge_iface: val }),
+        success: function(res) {
+            if (res.code === 200) toast('success', 'Bridge 网卡已保存');
+            else toast('error', res.message || '保存失败');
+        },
+        error: function() { toast('error', '网络错误'); }
+    });
+}
+
 // ───────────────────── ② 当前封锁端口 ─────────────────────────────
 function loadBlockedPorts() {
     $.get('/api/admin/firewall/blocked-ports', function(res) {
         if (res.code !== 200) {
-            if (res.message && res.message.indexOf('未初始化') !== -1) {
-                $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">防火墙未启用（config.yaml firewall.enable: false）</div>');
-                $('#stat-enabled').text('已禁用').removeClass('text-gray-400').addClass('text-red-500');
-            }
+            $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">加载失败</div>');
             return;
         }
-        $('#stat-enabled').text('运行中').removeClass('text-gray-400').addClass('text-green-600');
         const ports = res.data || [];
         $('#blockedPortsCount').text(ports.length);
         $('#stat-blocked-ports').text(ports.length + ' 个').removeClass('text-gray-400').addClass(ports.length ? 'text-red-600' : 'text-green-600');
@@ -395,7 +454,6 @@ function loadBlockedPorts() {
             $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">当前无封锁端口</div>');
             return;
         }
-        // 按端口排序
         ports.sort(function(a, b) { return a.port - b.port; });
         let html = '<div class="overflow-x-auto"><table class="table table-xs w-full">';
         html += '<thead><tr class="text-xs text-gray-500"><th>端口</th><th>到期时间（UTC）</th><th>剩余</th></tr></thead><tbody>';
