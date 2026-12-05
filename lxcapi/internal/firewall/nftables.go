@@ -130,8 +130,8 @@ func AddTProxyEgressRule(bridgeIface string) error {
 		"ip", "daddr", "!=", "10.0.0.0/8",
 		"ip", "daddr", "!=", "172.16.0.0/12",
 		"ip", "daddr", "!=", "192.168.0.0/16",
-		"tcp",
-		"tproxy", "to", ":" + port,
+		"meta", "l4proto", "tcp",
+		"tproxy", "ip", "to", ":" + port,
 		"meta", "mark", "set", mark,
 	}
 	out, err = exec.Command("nft", tcpArgs...).CombinedOutput()
@@ -290,7 +290,6 @@ func FlushProcessBlockSets() {
 	exec.Command("nft", "flush", "set", "inet", filterTable, pblockSet6).Run()
 }
 
-
 func InitBlockedSets() error {
 	cmds := [][]string{
 		{"add", "set", "inet", filterTable, blockedSet4,
@@ -339,14 +338,48 @@ func SyncBlockedCIDRs(cidrs []string) error {
 	return nil
 }
 
+// addSetElements 批量向 nftables 集合写入元素。
+// 使用单次 `nft -f -`（stdin 脚本）代替逐条 exec，几千条 CNIP 时
+// 子进程数量从 N 降到 1，写入速度提升数十倍。
+// 每 chunkSize 条合并为一行，避免单行过长触发 nft 解析限制。
 func addSetElements(setName string, items []string) error {
-	for _, item := range items {
-		args := []string{"add", "element", "inet", filterTable, setName, "{", item, "}"}
-		out, err := exec.Command("nft", args...).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("nft 添加集合元素失败(%s %s): %v (%s)",
-				setName, item, err, strings.TrimSpace(string(out)))
+	if len(items) == 0 {
+		return nil
+	}
+	const chunkSize = 1000
+
+	// 去重，避免集合内重复元素触发 nft "File exists" 导致整批失败
+	seen := make(map[string]struct{}, len(items))
+	uniq := items[:0]
+	for _, it := range items {
+		if _, ok := seen[it]; ok {
+			continue
 		}
+		seen[it] = struct{}{}
+		uniq = append(uniq, it)
+	}
+
+	var script strings.Builder
+	for i := 0; i < len(uniq); i += chunkSize {
+		end := i + chunkSize
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		script.WriteString("add element inet ")
+		script.WriteString(filterTable)
+		script.WriteString(" ")
+		script.WriteString(setName)
+		script.WriteString(" { ")
+		script.WriteString(strings.Join(uniq[i:end], ", "))
+		script.WriteString(" }\n")
+	}
+
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script.String())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 批量添加集合元素失败(%s, %d 条): %v (%s)",
+			setName, len(uniq), err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

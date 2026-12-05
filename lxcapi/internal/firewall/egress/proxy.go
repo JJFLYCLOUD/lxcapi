@@ -125,10 +125,15 @@ func (s *Server) handleConn(src net.Conn) {
 		host = sniff.Domain
 	}
 
-	// 域名路由匹配
+	// 域名路由匹配：先按嗅探到的域名匹配，未命中或无域名时回退到默认路由。
 	var route *Route
-	if router := s.router.get(); router != nil && sniff.Domain != "" {
-		route = router.Match(sniff.Domain)
+	if router := s.router.get(); router != nil {
+		if sniff.Domain != "" {
+			route = router.Match(sniff.Domain)
+		}
+		if route == nil {
+			route = router.MatchDefault()
+		}
 	}
 
 	dst, err := s.dialer.Dial(s.ctx, "tcp", host, port, route)

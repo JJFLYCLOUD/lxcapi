@@ -3,6 +3,7 @@
 package firewall
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -51,6 +52,7 @@ type Manager struct {
 	// 进程检测封锁：当前正在被封锁的容器 name → {v4, v6}
 	processBlockMu      sync.RWMutex
 	processBlockedConts map[string]processBlockEntry // 容器名 → IP 对
+	processScanCancel   context.CancelFunc           // 进程检测循环取消函数
 }
 
 var GlobalManager *Manager
@@ -73,7 +75,7 @@ func InitManager() error {
 	// 先加载（或创建默认）设置行
 	var s models.FirewallSettings
 	if err := db.DB.First(&s).Error; err != nil {
-		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2}
+		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, ProcessScanInterval: 60}
 		if err := db.DB.Create(&s).Error; err != nil {
 			return fmt.Errorf("防火墙设置初始化失败: %w", err)
 		}
@@ -124,15 +126,16 @@ func (m *Manager) startRuntime() error {
 		logger.Warn("防火墙: 进程封锁集合创建失败: %v", err)
 	}
 
-	// 2. Load chnroutes2 CNIP set into nftables (kernel-side CN IP list)
-	if err := m.syncCNIPFromCache(); err != nil {
-		logger.Warn("防火墙: CNIP 集合加载失败，尝试后台下载: %v", err)
-		go func() {
+	// 2. 后台加载 CNIP 集合，避免几千条 nft 写入阻塞启动流程。
+	//    启动完成后集合会异步填充，规则引用空集合期间不命中任何流量。
+	go func() {
+		if err := m.syncCNIPFromCache(); err != nil {
+			logger.Warn("防火墙: CNIP 缓存加载失败，尝试后台下载: %v", err)
 			if err := m.UpdateCNIPSet("", ""); err != nil {
 				logger.Warn("防火墙: CNIP 集合后台下载失败: %v", err)
 			}
-		}()
-	}
+		}
+	}()
 
 	// 3. Ingress engine
 	engine := ingress.NewEngine()
@@ -170,6 +173,10 @@ func (m *Manager) startRuntime() error {
 	m.mu.Lock()
 	m.running = true
 	m.mu.Unlock()
+
+	// 8. 启动独立的进程检测扫描循环（频率由 process_scan_interval 控制）
+	m.startProcessScanLoop()
+
 	logger.OK("防火墙运行时已启动")
 	return nil
 }
@@ -201,6 +208,9 @@ func (m *Manager) startEgress() {
 
 // stopRuntime 停止全部防火墙子系统并清理 nftables 规则。
 func (m *Manager) stopRuntime() {
+	// 先停止进程检测循环，避免其在清理 nftables 时继续写入
+	m.stopProcessScanLoop()
+
 	m.mu.Lock()
 	engine := m.ingressEngine
 	proxy := m.egressProxy
@@ -353,6 +363,9 @@ func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	if s.FETBlockMinutes <= 0 {
 		s.FETBlockMinutes = 2
 	}
+	if s.ProcessScanInterval <= 0 {
+		s.ProcessScanInterval = 60
+	}
 	if err := db.DB.Save(&s).Error; err != nil {
 		return err
 	}
@@ -404,11 +417,8 @@ func (m *Manager) reloadEgressRoutes() error {
 
 	routes := make([]*egress.Route, 0, len(dbRoutes))
 	for _, dr := range dbRoutes {
-		var domains []string
-		if err := json.Unmarshal([]byte(dr.Domains), &domains); err != nil {
-			logger.Warn("防火墙: 解析域名路由 %d 失败: %v", dr.ID, err)
-			continue
-		}
+		// 域名列表为空表示「默认路由」，匹配所有未被其他规则命中的流量。
+		domains := models.ParseDomains(dr.Domains)
 		routes = append(routes, &egress.Route{
 			ID:        dr.ID,
 			Name:      dr.Name,
@@ -435,13 +445,13 @@ func flushChain(table, chain string) {
 // --- CNIP 集合（chnroutes2）+ blocked_ports（FET 临时封锁端口）---
 
 const (
-	cnipSet4         = "cnip4"
-	cnipSet6         = "cnip6"
-	blockedPortsSet  = "blocked_ports"
-	DefaultChnV4URL  = "https://gaoyifan.github.io/china-operator-ip/china.txt"
-	DefaultChnV6URL  = "https://gaoyifan.github.io/china-operator-ip/china6.txt"
-	chnCachePathV4   = "data/chnroutes_v4.txt"
-	chnCachePathV6   = "data/chnroutes_v6.txt"
+	cnipSet4        = "cnip4"
+	cnipSet6        = "cnip6"
+	blockedPortsSet = "blocked_ports"
+	DefaultChnV4URL = "https://gaoyifan.github.io/china-operator-ip/china.txt"
+	DefaultChnV6URL = "https://gaoyifan.github.io/china-operator-ip/china6.txt"
+	chnCachePathV4  = "data/chnroutes_v4.txt"
+	chnCachePathV6  = "data/chnroutes_v6.txt"
 )
 
 // InitCNIPSets 创建中国 IP 集合（cnip4/cnip6，interval 支持 CIDR）。
@@ -785,7 +795,7 @@ func (m *Manager) GetChnURLs() (v4URL, v6URL string) {
 
 // --- 进程检测封锁 ---
 
-// processBlockEntry 记录被进程检测封锁的容器当前 IP（包内类型，monitor 通过 ApplyProcessBlock 传入导出类型）。
+// processBlockEntry 记录被进程检测封锁的容器当前 IP（包内类型）。
 type processBlockEntry struct {
 	V4 string
 	V6 string
@@ -804,7 +814,7 @@ type ProcessBlockEntry struct {
 	V6            string `json:"v6"`
 }
 
-// ApplyProcessBlock 由 monitor 每周期调用，传入「当前应被封锁的容器→IP」映射。
+// ApplyProcessBlock 由进程检测循环每周期调用，传入「当前应被封锁的容器→IP」映射。
 // 与上次状态比对：新增的容器加入 pblock 集合，消失的容器从集合移除。
 func (m *Manager) ApplyProcessBlock(active map[string]ProcessBlockContEntry) {
 	if !m.runningNow() {
@@ -837,13 +847,6 @@ func (m *Manager) ApplyProcessBlock(active map[string]ProcessBlockContEntry) {
 		m.processBlockedConts[name] = processBlockEntry{V4: entry.V4, V6: entry.V6}
 		logger.Info("防火墙: 进程封锁生效 %s (v4=%s v6=%s)", name, entry.V4, entry.V6)
 	}
-}
-
-// ProcessBlockEnabled 返回进程检测开关当前状态及进程名列表。
-func (m *Manager) ProcessBlockEnabled() (bool, string) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.settings.EnableProcessBlock, m.settings.BlockProcessNames
 }
 
 // GetProcessBlockedContainers 返回当前被进程封锁的容器列表（供 API 展示）。

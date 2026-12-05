@@ -114,8 +114,9 @@ type Router struct {
 }
 
 type routeEntry struct {
-	route   *Route
-	matcher *DomainMatcher
+	route    *Route
+	matcher  *DomainMatcher
+	matchAll bool // 域名列表为空 → 默认路由，匹配所有流量
 }
 
 func NewRouter() *Router {
@@ -127,8 +128,9 @@ func (r *Router) SetRoutes(routes []*Route) {
 	entries := make([]*routeEntry, 0, len(routes))
 	for _, rt := range routes {
 		entries = append(entries, &routeEntry{
-			route:   rt,
-			matcher: NewDomainMatcher(rt.Domains),
+			route:    rt,
+			matcher:  NewDomainMatcher(rt.Domains),
+			matchAll: len(rt.Domains) == 0,
 		})
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
@@ -140,11 +142,24 @@ func (r *Router) SetRoutes(routes []*Route) {
 }
 
 // Match 返回域名命中的最高优先级规则；未命中返回 nil。
+// 域名列表为空的默认路由会命中任意域名。
 func (r *Router) Match(domain string) *Route {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, e := range r.routes {
-		if e.matcher.Matches(domain) {
+		if e.matchAll || e.matcher.Matches(domain) {
+			return e.route
+		}
+	}
+	return nil
+}
+
+// MatchDefault 返回最高优先级的默认路由（域名列表为空），用于无法嗅探域名的流量。
+func (r *Router) MatchDefault() *Route {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, e := range r.routes {
+		if e.matchAll {
 			return e.route
 		}
 	}

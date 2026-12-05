@@ -20,7 +20,7 @@ func GetFirewallSettings(c *gin.Context) {
 		// manager 未初始化（极少发生），直接读库
 		var s models.FirewallSettings
 		if err := db.DB.First(&s).Error; err != nil {
-			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2}
+			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, ProcessScanInterval: 60}
 		}
 		response.Success(c, s)
 		return
@@ -39,6 +39,7 @@ func PutFirewallSettings(c *gin.Context) {
 		EnableProxyBlock    *bool   `json:"enable_proxy_block"`
 		EnableProcessBlock  *bool   `json:"enable_process_block"`
 		BlockProcessNames   *string `json:"block_process_names"`
+		ProcessScanInterval *int    `json:"process_scan_interval"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
@@ -52,7 +53,7 @@ func PutFirewallSettings(c *gin.Context) {
 	} else {
 		// fallback：直接读库（manager 未初始化时）
 		if err := db.DB.First(&s).Error; err != nil {
-			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2}
+			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, ProcessScanInterval: 60}
 		}
 	}
 
@@ -80,6 +81,9 @@ func PutFirewallSettings(c *gin.Context) {
 	}
 	if req.BlockProcessNames != nil {
 		s.BlockProcessNames = *req.BlockProcessNames
+	}
+	if req.ProcessScanInterval != nil {
+		s.ProcessScanInterval = *req.ProcessScanInterval
 	}
 
 	if fw != nil {
@@ -113,13 +117,13 @@ func ListDomainRoutes(c *gin.Context) {
 // CreateDomainRoute POST /api/admin/firewall/domain-routes
 func CreateDomainRoute(c *gin.Context) {
 	var req struct {
-		Name      string  `json:"name" binding:"required"`
-		Domains   string  `json:"domains" binding:"required"`
-		Action    string  `json:"action"`
-		IPFamily  string  `json:"ip_family"`
-		Interface string  `json:"interface"`
-		Priority  *int    `json:"priority"`
-		Enabled   *bool   `json:"enabled"`
+		Name      string `json:"name" binding:"required"`
+		Domains   string `json:"domains"`
+		Action    string `json:"action"`
+		IPFamily  string `json:"ip_family"`
+		Interface string `json:"interface"`
+		Priority  *int   `json:"priority"`
+		Enabled   *bool  `json:"enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
@@ -139,9 +143,14 @@ func CreateDomainRoute(c *gin.Context) {
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	domainsJSON, err := models.NormalizeDomains(req.Domains)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	dr := models.DomainRoute{
 		Name:      req.Name,
-		Domains:   req.Domains,
+		Domains:   domainsJSON,
 		Action:    req.Action,
 		IPFamily:  req.IPFamily,
 		Interface: req.Interface,
@@ -187,7 +196,12 @@ func UpdateDomainRoute(c *gin.Context) {
 		dr.Name = *req.Name
 	}
 	if req.Domains != nil {
-		dr.Domains = *req.Domains
+		domainsJSON, nerr := models.NormalizeDomains(*req.Domains)
+		if nerr != nil {
+			response.Error(c, http.StatusBadRequest, nerr.Error())
+			return
+		}
+		dr.Domains = domainsJSON
 	}
 	if req.Action != nil {
 		dr.Action = *req.Action

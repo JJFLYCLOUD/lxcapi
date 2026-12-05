@@ -133,13 +133,20 @@
                                 onchange="saveSetting('enable_process_block', this.checked, this); $('#processBlockNamesRow').toggleClass('hidden', !this.checked)">
                         </div>
                     </div>
-                    <!-- 进程名输入（整行，仅在进程检测开启时显示） -->
+                    <!-- 进程名 / 检测频率（仅在进程检测开启时显示） -->
                     <div id="processBlockNamesRow" class="mt-3 hidden">
-                        <div class="text-xs font-medium text-gray-600 mb-1">目标进程名（竖线分隔，包含匹配，不区分大小写）</div>
-                        <div class="flex gap-2">
-                            <input type="text" id="inputProcessNames" placeholder="xrayr|v2bx|v2node|soga|heka|board-node|arinode|oxrift"
-                                class="input input-bordered input-xs flex-1">
-                            <button onclick="saveProcessNames()" class="btn btn-xs btn-primary">保存</button>
+                        <div class="flex items-end gap-3">
+                            <div class="flex-1 min-w-0">
+                                <div class="text-xs font-medium text-gray-600 mb-1">目标进程名（竖线分隔，包含匹配，不区分大小写）</div>
+                                <input type="text" id="inputProcessNames" placeholder="xrayr|v2bx|v2node|soga|heka|board-node|arinode|oxrift"
+                                    class="input input-bordered input-xs w-full">
+                            </div>
+                            <div class="shrink-0">
+                                <div class="text-xs font-medium text-gray-600 mb-1 text-center">频率(秒)</div>
+                                <input type="number" id="inputProcessInterval" min="10" max="3600" value="60"
+                                    class="input input-bordered input-xs w-16 text-center">
+                            </div>
+                            <button onclick="saveProcessSettings()" class="btn btn-xs btn-primary shrink-0">保存</button>
                         </div>
                     </div>
                 </div>
@@ -293,8 +300,8 @@
                     </div>
                 </div>
                 <div class="form-control">
-                    <label class="label py-1"><span class="label-text text-xs">域名列表（每行一条，支持 domain: / full:）</span></label>
-                    <textarea id="drDomains" class="textarea textarea-bordered h-20 text-xs font-mono" placeholder="domain:example.com&#10;full:www.google.com" required></textarea>
+                    <label class="label py-1"><span class="label-text text-xs">域名列表（每行一条，支持 domain: / full:；留空 = 默认路由，匹配所有其他流量）</span></label>
+                    <textarea id="drDomains" class="textarea textarea-bordered h-20 text-xs font-mono" placeholder="domain:example.com&#10;full:www.google.com&#10;（留空表示默认路由）"></textarea>
                 </div>
                 <div class="grid grid-cols-2 gap-3">
                     <div class="form-control">
@@ -403,6 +410,7 @@ function loadFirewallSettings() {
         $('#toggleProcessBlock').prop('checked', s.enable_process_block);
         $('#inputBlockMinutes').val(s.fet_block_minutes || 2);
         $('#inputProcessNames').val(s.block_process_names || '');
+        $('#inputProcessInterval').val(s.process_scan_interval || 60);
         // 进程名行显示/隐藏
         if (s.enable_process_block) {
             $('#processBlockNamesRow').removeClass('hidden');
@@ -455,15 +463,17 @@ function saveTextSettings() {
     });
 }
 
-// 保存进程检测目标进程名
-function saveProcessNames() {
+// 保存进程检测目标进程名与检测频率
+function saveProcessSettings() {
     const names = $('#inputProcessNames').val().trim();
+    const interval = parseInt($('#inputProcessInterval').val());
     if (!names) { toast('error', '进程名不能为空（关闭进程检测请使用开关）'); return; }
+    if (isNaN(interval) || interval < 10) { toast('error', '检测频率需为 ≥10 的整数秒'); return; }
     $.ajax({
         url: '/api/admin/firewall/settings',
         method: 'PUT',
         contentType: 'application/json',
-        data: JSON.stringify({ block_process_names: names }),
+        data: JSON.stringify({ block_process_names: names, process_scan_interval: interval }),
         success: function(res) {
             if (res.code === 200) toast('success', '已保存，下个检测周期生效');
             else toast('error', res.message || '保存失败');
@@ -615,6 +625,16 @@ $('#cidrForm').on('submit', function(e) {
 // ───────────────────── ④ 出站域名路由 ─────────────────────
 let domainRoutes = [];
 
+// 数据库中的 domains 是 JSON 数组字符串，编辑框按每行一条展示。
+function domainListText(s) {
+    if (!s) return '';
+    try {
+        const arr = JSON.parse(s);
+        if (Array.isArray(arr)) return arr.join('\n');
+    } catch (e) { /* 旧数据是纯文本，直接展示 */ }
+    return s;
+}
+
 function openDomainRoutesModal() {
     loadDomainRoutes();
     document.getElementById('domainRoutesModal').showModal();
@@ -638,11 +658,14 @@ function renderDomainRoutes() {
     let html = '<div class="overflow-x-auto"><table class="table table-sm w-full">';
     html += '<thead><tr class="text-xs text-gray-500"><th>名称</th><th>域名</th><th>动作</th><th>网卡</th><th>启用</th><th class="text-right">操作</th></tr></thead><tbody>';
     domainRoutes.forEach(function(r) {
-        const domains = r.domains.length > 50 ? r.domains.substring(0, 50) + '…' : r.domains;
+        const domText = domainListText(r.domains);
+        const display = domText
+            ? (domText.length > 50 ? domText.substring(0, 50) + '…' : domText)
+            : '（全部其他）';
         const badge = actionBadge[r.action] || 'badge-ghost';
         html += `<tr>
             <td class="font-medium text-sm">${r.name}</td>
-            <td class="font-mono text-xs text-gray-600 max-w-48 truncate" title="${r.domains}">${domains}</td>
+            <td class="font-mono text-xs text-gray-600 max-w-48 truncate" title="${domText}">${display}</td>
             <td><span class="badge badge-sm ${badge}">${actionLabel[r.action] || r.action}</span></td>
             <td class="font-mono text-xs">${r.interface || '—'}</td>
             <td>
@@ -671,7 +694,7 @@ function showDomainRouteModal(id) {
         $('#drId').val(r.id);
         $('#drName').val(r.name);
         $('#drPriority').val(r.priority);
-        $('#drDomains').val(r.domains);
+        $('#drDomains').val(domainListText(r.domains));
         $('#drAction').val(r.action);
         $('#drIPFamily').val(r.ip_family);
         $('#drInterface').val(r.interface);
