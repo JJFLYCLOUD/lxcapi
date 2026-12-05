@@ -7,49 +7,87 @@ import (
 )
 
 // DomainMatcher 将域名与规则中的域名模式匹配。
-// 模式支持：完整域名 "example.com"（隐含子域名）、
-// 前缀通配 "*.cloudflare.com"、后缀 ".google.com"。
+//
+// 支持两种语法（xray 路由风格）：
+//   - full:www.example.com  —— 仅精确匹配，不含子域名
+//   - domain:example.com    —— 匹配自身及所有子域名
+//
+// 裸写（无前缀）及旧式通配写法（*.example.com / .example.com）均按 domain: 语义处理，
+// 以保持向后兼容。
 type DomainMatcher struct {
-	exact    map[string]struct{} // 完整匹配（含子域名隐含）
-	suffixes []string           // 后缀匹配（.google.com）
+	full   map[string]struct{} // full: —— 仅精确匹配
+	domain map[string]struct{} // domain: —— 自身 + 子域名
 }
 
+// NewDomainMatcher 解析 patterns 列表，构建 DomainMatcher。
 func NewDomainMatcher(patterns []string) *DomainMatcher {
-	m := &DomainMatcher{exact: make(map[string]struct{})}
+	m := &DomainMatcher{
+		full:   make(map[string]struct{}),
+		domain: make(map[string]struct{}),
+	}
 	for _, p := range patterns {
 		p = strings.ToLower(strings.TrimSpace(p))
 		if p == "" {
 			continue
 		}
-		if strings.HasPrefix(p, "*.") {
-			m.suffixes = append(m.suffixes, p[1:]) // ".cloudflare.com"
-		} else if strings.HasPrefix(p, ".") {
-			m.suffixes = append(m.suffixes, p)
-		} else {
-			m.exact[trimTrailingDot(p)] = struct{}{}
-			// 完整域名隐含子域名：example.com 也匹配 sub.example.com
-			m.suffixes = append(m.suffixes, "."+p)
+		switch {
+		case strings.HasPrefix(p, "full:"):
+			// full: —— 精确匹配
+			host := trimTrailingDot(strings.TrimPrefix(p, "full:"))
+			if host != "" {
+				m.full[host] = struct{}{}
+			}
+		case strings.HasPrefix(p, "domain:"):
+			// domain: —— 自身 + 子域名
+			host := trimTrailingDot(strings.TrimPrefix(p, "domain:"))
+			if host != "" {
+				m.domain[host] = struct{}{}
+			}
+		case strings.HasPrefix(p, "*."):
+			// 旧式通配：*.example.com → domain:example.com
+			host := trimTrailingDot(p[2:])
+			if host != "" {
+				m.domain[host] = struct{}{}
+			}
+		case strings.HasPrefix(p, "."):
+			// 旧式后缀：.example.com → domain:example.com
+			host := trimTrailingDot(p[1:])
+			if host != "" {
+				m.domain[host] = struct{}{}
+			}
+		default:
+			// 裸写：example.com → domain:example.com
+			host := trimTrailingDot(p)
+			if host != "" {
+				m.domain[host] = struct{}{}
+			}
 		}
 	}
-	sort.Strings(m.suffixes)
 	return m
 }
 
-// Matches 判断 domain（已转小写）是否命中任一模式。
+// Matches 判断 domain 是否命中任一模式。
 func (m *DomainMatcher) Matches(domain string) bool {
-	domain = strings.ToLower(strings.TrimSpace(domain))
-	domain = trimTrailingDot(domain)
+	domain = trimTrailingDot(strings.ToLower(strings.TrimSpace(domain)))
 	if domain == "" {
 		return false
 	}
-	if _, ok := m.exact[domain]; ok {
+	// full: 精确匹配
+	if _, ok := m.full[domain]; ok {
 		return true
 	}
-	// 后缀匹配
-	for _, sfx := range m.suffixes {
-		if strings.HasSuffix(domain, sfx) {
+	// domain: 匹配自身或子域名
+	// 逐级向上查找：sub.a.example.com → a.example.com → example.com
+	d := domain
+	for {
+		if _, ok := m.domain[d]; ok {
 			return true
 		}
+		dot := strings.IndexByte(d, '.')
+		if dot < 0 {
+			break
+		}
+		d = d[dot+1:]
 	}
 	return false
 }

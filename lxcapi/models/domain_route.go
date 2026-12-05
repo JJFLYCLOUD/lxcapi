@@ -7,8 +7,10 @@ import "time"
 type DomainRoute struct {
 	ID          uint      `gorm:"primaryKey" json:"id"`
 	Name        string    `gorm:"size:100;not null" json:"name"`
-	// Domains 是 JSON 字符串数组，支持完整域名、子域名后缀、通配符前缀。
-	// 示例：["example.com", ".google.com", "*.cloudflare.com"]
+	// Domains 是 JSON 字符串数组，支持 xray 路由风格语法：
+	//   "domain:example.com"  —— 匹配 example.com 及其所有子域名
+	//   "full:www.example.com" —— 仅精确匹配 www.example.com
+	// 裸写（无前缀）等同于 domain: 语义，旧式 *.x.com / .x.com 写法同样兼容。
 	Domains     string    `gorm:"type:text;not null" json:"domains"`
 	Action      string    `gorm:"size:20;not null;default:'route'" json:"action"`
 	// Action 可选值：
