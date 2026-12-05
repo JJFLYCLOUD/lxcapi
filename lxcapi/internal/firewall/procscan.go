@@ -101,8 +101,9 @@ func (m *Manager) scanProcessesOnce() {
 	m.ApplyProcessBlock(active)
 }
 
-// scanContainerProcesses 扫描 /proc 一次，返回「容器名 → 进程名列表」。
-// 读取失败或无容器归属的 PID 会被跳过。
+// scanContainerProcesses 扫描 /proc 一次，返回「容器名 → 进程命令行列表」。
+// 命令行取自 /proc/<pid>/cmdline（包含完整可执行路径与参数），
+// 读取失败、命令行不可用或无容器归属的 PID 会被跳过。
 func scanContainerProcesses() map[string][]string {
 	result := make(map[string][]string)
 
@@ -117,11 +118,14 @@ func scanContainerProcesses() map[string][]string {
 		}
 		pid := e.Name()
 
-		commRaw, err := os.ReadFile("/proc/" + pid + "/comm")
+		cmdlineRaw, err := os.ReadFile("/proc/" + pid + "/cmdline")
 		if err != nil {
 			continue
 		}
-		comm := strings.ToLower(strings.TrimSpace(string(commRaw)))
+		cmdline := normalizeCmdline(cmdlineRaw)
+		if cmdline == "" {
+			continue
+		}
 
 		cgroupData, err := os.ReadFile("/proc/" + pid + "/cgroup")
 		if err != nil {
@@ -131,9 +135,24 @@ func scanContainerProcesses() map[string][]string {
 		if containerName == "" {
 			continue
 		}
-		result[containerName] = append(result[containerName], comm)
+		result[containerName] = append(result[containerName], cmdline)
 	}
 	return result
+}
+
+// normalizeCmdline 把 /proc/<pid>/cmdline 的 NUL 分隔 argv 转成小写的
+// 空格连接字符串，便于做不区分大小写的子串匹配（可命中 argv[0] 中的完整路径，
+// 例如 /usr/local/bin/xray 会被模式 "xray" 命中）。
+func normalizeCmdline(raw []byte) string {
+	parts := strings.Split(string(raw), "\x00")
+	args := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			args = append(args, p)
+		}
+	}
+	return strings.ToLower(strings.Join(args, " "))
 }
 
 // parseIncusContainer 从 /proc/<pid>/cgroup 内容提取 Incus 容器名。
