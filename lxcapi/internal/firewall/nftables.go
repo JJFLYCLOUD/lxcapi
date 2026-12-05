@@ -171,11 +171,14 @@ func AddTProxyEgressRule(bridgeIface string) error {
 		return fmt.Errorf("nft 添加 TPROXY 已连接快速路径失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
-	// 仅 TCP 走 TPROXY（UDP 未实现中继，拦截会破坏 DNS）。
+	// 仅 TCP 且仅新建连接走 TPROXY（UDP 未实现中继，拦截会破坏 DNS）。
+	// ct state new 非常关键：容器回给外部客户的端口映射回包属于 ESTABLISHED，
+	// 若不限状态会被 TPROXY 劫持到代理端口，导致所有 TCP 端口映射不通。
 	// 排除 RFC1918 私有段（容器内通信不需要 TPROXY）。
 	tcpArgs := []string{
 		"add", "rule", "inet", filterTable, "prerouting",
 		"iifname", bridgeIface,
+		"ct", "state", "new",
 		"ip", "daddr", "!=", "10.0.0.0/8",
 		"ip", "daddr", "!=", "172.16.0.0/12",
 		"ip", "daddr", "!=", "192.168.0.0/16",
