@@ -12,6 +12,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lxcapi/pkg/logger"
@@ -30,6 +31,15 @@ const (
 	sniffExtraWindow = 400 * time.Millisecond
 	// maxSniffBytes 是协议嗅探的最大缓冲，覆盖后量子 TLS ClientHello。
 	maxSniffBytes = 20 * 1024
+
+	// maxProxyConns 是出站代理的全局并发连接上限。
+	maxProxyConns = 4096
+	// proxyIdleTimeout 是连接双向都无数据时的回收时间。
+	proxyIdleTimeout = 5 * time.Minute
+	// idleCheckInterval 是空闲连接扫描周期。
+	idleCheckInterval = 30 * time.Second
+	// rejectLogInterval 限制「连接数已满」日志的频率，避免日志洪水。
+	rejectLogInterval = 5 * time.Second
 )
 
 // Server is the TPROXY transparent proxy server for egress traffic.
@@ -41,6 +51,11 @@ type Server struct {
 	router   atomicRouter
 	ctx      context.Context
 	cancel   context.CancelFunc
+
+	connMu        sync.Mutex
+	conns         map[net.Conn]*activityTracker // 当前活动连接 → 最近活动时间
+	sem           chan struct{}                 // 连接数信号量
+	lastRejectLog time.Time
 }
 
 // atomicRouter 允许热更新 Router 而不加锁。
@@ -64,7 +79,12 @@ func (a *atomicRouter) set(r *Router) {
 // NewServer creates an egress Server. Call Start() to begin listening.
 // iface 非空时监听 socket 会通过 SO_BINDTODEVICE 只接收该网卡的流量。
 func NewServer(router *Router, iface string) *Server {
-	s := &Server{dialer: NewDialer(), iface: iface}
+	s := &Server{
+		dialer: NewDialer(),
+		iface:  iface,
+		conns:  make(map[net.Conn]*activityTracker),
+		sem:    make(chan struct{}, maxProxyConns),
+	}
 	s.router.set(router)
 	return s
 }
@@ -80,16 +100,19 @@ func (s *Server) Start() error {
 	s.listener = ln
 	s.localIPs = collectLocalIPs()
 	if s.iface != "" {
-		logger.OK("防火墙出站代理已启动，监听 :%d (TPROXY, iface=%s)", ListenPort, s.iface)
+		logger.OK("防火墙出站代理已启动，监听 :%d (TPROXY, iface=%s, max=%d, idle=%v)",
+			ListenPort, s.iface, maxProxyConns, proxyIdleTimeout)
 	} else {
-		logger.OK("防火墙出站代理已启动，监听 :%d (TPROXY)", ListenPort)
+		logger.OK("防火墙出站代理已启动，监听 :%d (TPROXY, max=%d, idle=%v)",
+			ListenPort, maxProxyConns, proxyIdleTimeout)
 	}
 
 	go s.acceptLoop()
+	go s.idleLoop()
 	return nil
 }
 
-// Stop shuts down the server.
+// Stop shuts down the server: stop accepting, then close every active tunnel.
 func (s *Server) Stop() {
 	if s.cancel != nil {
 		s.cancel()
@@ -97,6 +120,12 @@ func (s *Server) Stop() {
 	if s.listener != nil {
 		s.listener.Close()
 	}
+
+	s.connMu.Lock()
+	for conn := range s.conns {
+		_ = conn.Close()
+	}
+	s.connMu.Unlock()
 }
 
 func (s *Server) acceptLoop() {
@@ -110,12 +139,78 @@ func (s *Server) acceptLoop() {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		go s.handleConn(conn)
+
+		// 连接数上限：达到上限时直接关闭新连接（fail-closed），
+		// 避免单个容器耗尽宿主机 FD / conntrack / 内存。
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			s.logReject()
+			continue
+		}
+
+		act := &activityTracker{}
+		act.touch()
+		s.connMu.Lock()
+		// Stop() 取消 ctx 后再关闭已登记连接。这里在同一把锁下检查 ctx，
+		// 避免「Stop 已遍历完 map 后，accept 又插入一条连接」的漏网竞态。
+		if s.ctx.Err() != nil {
+			s.connMu.Unlock()
+			<-s.sem
+			_ = conn.Close()
+			return
+		}
+		s.conns[conn] = act
+		s.connMu.Unlock()
+
+		go func(c net.Conn, a *activityTracker) {
+			defer func() {
+				<-s.sem
+				s.connMu.Lock()
+				delete(s.conns, c)
+				s.connMu.Unlock()
+			}()
+			s.handleConn(c, a)
+		}(conn, act)
 	}
 }
 
-func (s *Server) handleConn(src net.Conn) {
-	defer src.Close()
+// logReject 限制「连接数已满」日志频率。
+func (s *Server) logReject() {
+	s.connMu.Lock()
+	if time.Since(s.lastRejectLog) < rejectLogInterval {
+		s.connMu.Unlock()
+		return
+	}
+	s.lastRejectLog = time.Now()
+	s.connMu.Unlock()
+	logger.Warn("防火墙出站代理连接数达到上限 %d，拒绝新连接", maxProxyConns)
+}
+
+// idleLoop 周期性关闭双向都无数据超过 proxyIdleTimeout 的连接。
+func (s *Server) idleLoop() {
+	ticker := time.NewTicker(idleCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case now := <-ticker.C:
+			s.connMu.Lock()
+			for conn, act := range s.conns {
+				if now.Sub(act.lastTime()) >= proxyIdleTimeout {
+					_ = conn.Close()
+				}
+			}
+			s.connMu.Unlock()
+		}
+	}
+}
+
+func (s *Server) handleConn(conn net.Conn, act *activityTracker) {
+	defer conn.Close()
+	src := &activityConn{Conn: conn, act: act}
 
 	// 读取首批数据用于协议嗅探。不能用长超时决定连接生死：
 	// 服务端先发 banner 的协议（SMTP/FTP/数据库等）此时没有客户端数据，
@@ -172,10 +267,11 @@ func (s *Server) handleConn(src net.Conn) {
 		return
 	}
 	defer dst.Close()
+	dstConn := &activityConn{Conn: dst, act: act}
 
 	// 将已读的首批数据发出
 	if len(payload) > 0 {
-		if _, err := dst.Write(payload); err != nil {
+		if _, err := dstConn.Write(payload); err != nil {
 			return
 		}
 	}
@@ -183,11 +279,11 @@ func (s *Server) handleConn(src net.Conn) {
 	// 双向复制
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(dst, src)
+		_, _ = io.Copy(dstConn, src)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(src, dst)
+		_, _ = io.Copy(src, dstConn)
 		done <- struct{}{}
 	}()
 	<-done
@@ -256,6 +352,42 @@ func needMoreSniff(p []byte) bool {
 		return !bytes.Contains(p, []byte("\r\n\r\n"))
 	}
 	return false
+}
+
+// activityTracker 记录连接最后一次双向读写活动时间（UnixNano），
+// 供空闲连接扫描使用。
+type activityTracker struct {
+	last atomic.Int64
+}
+
+func (a *activityTracker) touch() {
+	a.last.Store(time.Now().UnixNano())
+}
+
+func (a *activityTracker) lastTime() time.Time {
+	return time.Unix(0, a.last.Load())
+}
+
+// activityConn 在每次成功读写后刷新活动时间。
+type activityConn struct {
+	net.Conn
+	act *activityTracker
+}
+
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.act.touch()
+	}
+	return n, err
+}
+
+func (c *activityConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.act.touch()
+	}
+	return n, err
 }
 
 // collectLocalIPs 收集本机所有接口地址，用于识别「直连代理端口」的自递归连接。
