@@ -422,8 +422,8 @@ const (
 	cnipSet4         = "cnip4"
 	cnipSet6         = "cnip6"
 	blockedPortsSet  = "blocked_ports"
-	DefaultChnV4URL  = "https://github.com/misakaio/chnroutes2/raw/master/chnroutes2/ipv4.txt"
-	DefaultChnV6URL  = "https://github.com/misakaio/chnroutes2/raw/master/chnroutes2/ipv6.txt"
+	DefaultChnV4URL  = "https://gaoyifan.github.io/china-operator-ip/china.txt"
+	DefaultChnV6URL  = "https://gaoyifan.github.io/china-operator-ip/china6.txt"
 	chnCachePathV4   = "data/chnroutes_v4.txt"
 	chnCachePathV6   = "data/chnroutes_v6.txt"
 )
