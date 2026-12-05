@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"lxcapi/internal/db"
+	"lxcapi/internal/firewall"
 	"lxcapi/internal/ipv6"
 	"lxcapi/internal/service"
 	"lxcapi/models"
@@ -186,6 +187,9 @@ func AllocatePortMapping(c *gin.Context) {
 			return
 		}
 
+		if fw := firewall.GlobalManager; fw != nil {
+			go fw.SyncPortsFromMappings()
+		}
 		response.Success(c, gin.H{
 			"mappings": createdMappings,
 			"total":    len(createdMappings),
@@ -254,6 +258,9 @@ func AllocatePortMapping(c *gin.Context) {
 			return
 		}
 
+		if fw := firewall.GlobalManager; fw != nil {
+			go fw.SyncPortsFromMappings()
+		}
 		response.Success(c, gin.H{
 			"mappings": createdMappings,
 			"total":    len(createdMappings),
@@ -283,6 +290,12 @@ func ReleasePortMapping(c *gin.Context) {
 	}
 
 	pmService := service.NewPortMappingService()
+	// 映射释放成功后同步防火墙端口检测规则
+	defer func() {
+		if fw := firewall.GlobalManager; fw != nil {
+			go fw.SyncPortsFromMappings()
+		}
+	}()
 
 	if len(req.IDs) > 0 {
 		successIDs := []uint{}

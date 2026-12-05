@@ -98,6 +98,12 @@ func AdminNginx(c *gin.Context) {
 	}))
 }
 
+func AdminFirewall(c *gin.Context) {
+	c.HTML(http.StatusOK, "admin/admin_firewall.html", utils.MergeTemplateData(c, gin.H{
+		"username": "admin",
+	}))
+}
+
 func ConsolePage(c *gin.Context) {
 	token := c.Query("token")
 	if token == "" {

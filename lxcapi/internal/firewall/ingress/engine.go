@@ -7,7 +7,6 @@ package ingress
 import (
 	"context"
 	"fmt"
-	"net"
 	"sync"
 
 	"github.com/florianl/go-nfqueue/v2"
@@ -21,27 +20,20 @@ const (
 	queueSize = 4096
 )
 
-// IPMatcher 判断一个 IP 是否属于特定地理位置/名单。
-// firewall.GeoIPMatcher 实现此接口。
-type IPMatcher interface {
-	Contains(ip net.IP) bool
-}
-
-// Rule 定义单个端口的检测规则。
-type Rule struct {
-	Port     int
-	Protocol string // "tcp" / "udp" / "both"
-	Mode     string // "fet_cn_block" / "proxy_block"
-	Enabled  bool
-}
-
 // Engine 在 NFQUEUE 上对入站 TCP 流量进行协议检测和访问控制。
+// 检测行为由两个全局 flag 控制：
+//   - enableFET: 对所有已注册端口执行 FET 检测，命中则触发 onBlockPort 回调（端口级 CN 封锁）
+//   - enableProxyBlock: 对所有已注册端口屏蔽 SOCKS/HTTP 代理协议（直接 drop）
+//
+// 两个 flag 独立，同时开启则每包做两种检测。
 type Engine struct {
 	mu sync.RWMutex
 
-	cnMatcher      IPMatcher       // 中国 IP 名单（FET 命中后判断 srcIP）
-	rules          map[int][]*Rule // dst-port -> rules
-	onBlockPort    func(port int)  // FET 命中时回调 Manager（端口级封锁）
+	ports           map[int]bool // 已注册端口集合
+	enableFET       bool         // 开启 FET 检测
+	enableProxyBlock bool        // 开启代理协议屏蔽
+
+	onBlockPort func(port int) // FET 命中时回调 Manager（端口级封锁）
 
 	nf     *nfqueue.Nfqueue
 	ctx    context.Context
@@ -51,63 +43,33 @@ type Engine struct {
 // NewEngine 创建入站检测引擎，不立即启动 NFQUEUE 监听。
 func NewEngine() *Engine {
 	return &Engine{
-		rules: make(map[int][]*Rule),
+		ports: make(map[int]bool),
 	}
 }
 
 // SetFETHitCallback 注入 FET 命中回调（由 Manager 在初始化时注入）。
-// 当 Engine 检测到 FET 流量且 srcIP 属于中国时，调用 cb(dstPort)。
+// Engine 检测到 FET 流量时调用 cb(dstPort)，由 Manager 触发 nftables 封锁。
 func (e *Engine) SetFETHitCallback(cb func(port int)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.onBlockPort = cb
 }
 
-// SetCNMatcher 设置/更新中国 IP 匹配器（热更新，线程安全）。
-func (e *Engine) SetCNMatcher(m IPMatcher) {
+// SetFlags 设置全局检测 flag。enableFET 开启 FET 检测，enableProxyBlock 开启代理屏蔽。
+func (e *Engine) SetFlags(enableFET, enableProxyBlock bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.cnMatcher = m
+	e.enableFET = enableFET
+	e.enableProxyBlock = enableProxyBlock
 }
 
-// AddRule 追加端口规则（幂等，相同端口+模式不重复添加）。
-func (e *Engine) AddRule(r *Rule) {
+// SetPorts 替换已注册端口集合（从映射表重建时使用）。
+func (e *Engine) SetPorts(ports []int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, existing := range e.rules[r.Port] {
-		if existing.Mode == r.Mode {
-			*existing = *r
-			return
-		}
-	}
-	e.rules[r.Port] = append(e.rules[r.Port], r)
-}
-
-// RemoveRule 删除端口规则。
-func (e *Engine) RemoveRule(port int, mode string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	rules := e.rules[port]
-	newRules := rules[:0]
-	for _, r := range rules {
-		if r.Mode != mode {
-			newRules = append(newRules, r)
-		}
-	}
-	if len(newRules) == 0 {
-		delete(e.rules, port)
-	} else {
-		e.rules[port] = newRules
-	}
-}
-
-// SetRules 替换全部规则（从数据库重建时使用）。
-func (e *Engine) SetRules(rules []*Rule) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.rules = make(map[int][]*Rule)
-	for _, r := range rules {
-		e.rules[r.Port] = append(e.rules[r.Port], r)
+	e.ports = make(map[int]bool, len(ports))
+	for _, p := range ports {
+		e.ports[p] = true
 	}
 }
 
@@ -179,8 +141,6 @@ func (e *Engine) processPacket(a nfqueue.Attribute) int {
 
 // classify 对原始 IP 包字节做协议分析，返回 NfAccept 或 NfDrop。
 func (e *Engine) classify(raw []byte) int {
-	// 解析 IP 层（根据版本号选择解码器）
-	var srcIP net.IP
 	var dstPort uint16
 	var payload []byte
 
@@ -190,68 +150,46 @@ func (e *Engine) classify(raw []byte) int {
 	}
 	packet := gopacket.NewPacket(raw, layerType, gopacket.DecodeOptions{Lazy: false, NoCopy: true})
 	if tcpLayer := packet.Layer(layers.LayerTypeTCP); tcpLayer != nil {
-		if ipLayer := packet.Layer(layers.LayerTypeIPv4); ipLayer != nil {
-			srcIP = ipLayer.(*layers.IPv4).SrcIP
-		} else if ip6 := packet.Layer(layers.LayerTypeIPv6); ip6 != nil {
-			srcIP = ip6.(*layers.IPv6).SrcIP
-		}
 		dstPort = uint16(tcpLayer.(*layers.TCP).DstPort)
 		payload = tcpLayer.(*layers.TCP).Payload
 	} else if udpLayer := packet.Layer(layers.LayerTypeUDP); udpLayer != nil {
-		// proxy_block / FET 均基于首包 payload，UDP 亦送检
-		if ipLayer := packet.Layer(layers.LayerTypeIPv4); ipLayer != nil {
-			srcIP = ipLayer.(*layers.IPv4).SrcIP
-		} else if ip6 := packet.Layer(layers.LayerTypeIPv6); ip6 != nil {
-			srcIP = ip6.(*layers.IPv6).SrcIP
-		}
 		dstPort = uint16(udpLayer.(*layers.UDP).DstPort)
 		payload = udpLayer.(*layers.UDP).Payload
-	}
-
-	if srcIP == nil {
-		// 非 TCP 或无法解析，放行
+	} else {
 		return nfqueue.NfAccept
 	}
 
 	e.mu.RLock()
-	rules := e.rules[int(dstPort)]
-	cnMatcher := e.cnMatcher
+	registered := e.ports[int(dstPort)]
+	enableFET := e.enableFET
+	enableProxy := e.enableProxyBlock
 	onBlockPort := e.onBlockPort
 	e.mu.RUnlock()
 
-	if len(rules) == 0 {
+	if !registered {
+		return nfqueue.NfAccept
+	}
+	if len(payload) == 0 {
 		return nfqueue.NfAccept
 	}
 
-	for _, rule := range rules {
-		if !rule.Enabled {
-			continue
-		}
-		switch rule.Mode {
-		case "proxy_block":
-			if len(payload) > 0 && (IsSOCKSProxy(payload) || IsHTTPProxy(payload)) {
-				logger.Info("防火墙: 封锁代理协议 src=%s dport=%d", srcIP, dstPort)
-				return nfqueue.NfDrop
-			}
-		case "fet_cn_block":
-			if len(payload) > 0 && IsFET(payload) {
-				if cnMatcher != nil && cnMatcher.Contains(srcIP) {
-					// 中国 IP + FET：通知 Manager 封锁该端口（nftables 内核 drop）
-					if onBlockPort != nil {
-						go onBlockPort(int(dstPort))
-					}
-					logger.Warn("防火墙: FET 命中 src=%s dport=%d，封锁端口", srcIP, dstPort)
-					return nfqueue.NfDrop
-				}
-				// 非中国 IP：仅记录日志，放行
-				logger.Info("防火墙: FET 流量（非中国 IP，放行）src=%s dport=%d", srcIP, dstPort)
-			}
-		}
+	// proxy_block 优先检测（明文协议，直接 drop）
+	if enableProxy && (IsSOCKSProxy(payload) || IsHTTPProxy(payload)) {
+		logger.Info("防火墙: 封锁代理协议 dport=%d", dstPort)
+		return nfqueue.NfDrop
 	}
+
+	// FET 检测（全加密流量，命中后端口级封锁中国 IP）
+	if enableFET && IsFET(payload) {
+		if onBlockPort != nil {
+			go onBlockPort(int(dstPort))
+		}
+		logger.Warn("防火墙: FET 命中 dport=%d，封锁端口（中国 IP）", dstPort)
+		return nfqueue.NfDrop
+	}
+
 	return nfqueue.NfAccept
 }
-
-// 以下为 nftables 管理辅助函数，构造 lxcfilter 表的 NFQUEUE 规则。
 
 // NftRules 返回针对给定端口和协议的 nftables NFQUEUE 规则字符串列表。
 // priority -150 确保在 lxcnat (-100) 之前运行。
@@ -268,4 +206,3 @@ func NftRules(port int, protocol string) []string {
 	}
 	return rules
 }
-

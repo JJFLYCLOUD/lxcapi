@@ -88,16 +88,10 @@ func main() {
 	// 防火墙初始化（需 IPv4/IPv6 网络组件已就绪）
 	if cfg.Firewall.Enable {
 		fwCfg := cfg.Firewall
-		blockWindow := 90 * time.Second
-		if fwCfg.BlockWindow != "" {
-			if d, err := time.ParseDuration(fwCfg.BlockWindow); err == nil {
-				blockWindow = d
-			}
-		}
 		if err := firewall.InitManagerFull(
-			fwCfg.BridgeIface, fwCfg.GeoIPURL,
+			fwCfg.BridgeIface,
 			fwCfg.ChnRoutesV4URL, fwCfg.ChnRoutesV6URL,
-			blockWindow, fwCfg.EnableEgress,
+			fwCfg.EnableEgress,
 		); err != nil {
 			logger.Error("防火墙初始化失败: %v", err)
 		}
@@ -300,6 +294,7 @@ func main() {
 		adminPages.GET("/templates", handlers.AdminTemplates)
 		adminPages.GET("/nginx", handlers.AdminNginx)
 		adminPages.GET("/nserIPv6", handlers.AdminIPv6Neighbor)
+		adminPages.GET("/firewall", handlers.AdminFirewall)
 	}
 	
 	r.POST("/api/admin/logout", admin.Logout)
@@ -333,10 +328,8 @@ func main() {
 		systemAPI.GET("/admin/access-token", system.GetAdminAccessToken)
 
 		// Firewall read-only
-		systemAPI.GET("/firewall/port-rules", system.ListFirewallPortRules)
 		systemAPI.GET("/firewall/domain-routes", system.ListDomainRoutes)
 		systemAPI.GET("/firewall/blocked-cidrs", system.ListBlockedCIDRs)
-		systemAPI.POST("/firewall/geoip/update", system.UpdateGeoIP)
 	}
 
 	r.GET("/api/public/port-range-config", admin.GetPortRangeConfigPublic)
@@ -393,10 +386,8 @@ func main() {
 		adminAPI.POST("/network/nat", admin.SetNetworkNATStatus)
 
 		// Firewall management
-		adminAPI.GET("/firewall/port-rules", admin.ListFirewallPortRules)
-		adminAPI.POST("/firewall/port-rules", admin.CreateFirewallPortRule)
-		adminAPI.PUT("/firewall/port-rules/:id", admin.UpdateFirewallPortRule)
-		adminAPI.DELETE("/firewall/port-rules/:id", admin.DeleteFirewallPortRule)
+		adminAPI.GET("/firewall/settings", admin.GetFirewallSettings)
+		adminAPI.PUT("/firewall/settings", admin.PutFirewallSettings)
 		adminAPI.GET("/firewall/domain-routes", admin.ListDomainRoutes)
 		adminAPI.POST("/firewall/domain-routes", admin.CreateDomainRoute)
 		adminAPI.PUT("/firewall/domain-routes/:id", admin.UpdateDomainRoute)
@@ -404,8 +395,8 @@ func main() {
 		adminAPI.GET("/firewall/blocked-cidrs", admin.ListBlockedCIDRs)
 		adminAPI.POST("/firewall/blocked-cidrs", admin.CreateBlockedCIDR)
 		adminAPI.DELETE("/firewall/blocked-cidrs/:id", admin.DeleteBlockedCIDR)
-		adminAPI.POST("/firewall/geoip/update", admin.UpdateGeoIP)
 		adminAPI.POST("/firewall/chnroutes/update", admin.UpdateChnRoutes)
+		adminAPI.GET("/firewall/chnroutes/current-urls", admin.GetChnCurrentURLs)
 		adminAPI.GET("/firewall/blocked-ports", admin.GetBlockedPorts)
 	}
 

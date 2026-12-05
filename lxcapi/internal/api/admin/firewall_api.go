@@ -11,121 +11,54 @@ import (
 	"lxcapi/pkg/response"
 )
 
-// --- Firewall Port Rules ---
+// --- Firewall Detection Settings ---
 
-// ListFirewallPortRules GET /api/admin/firewall/port-rules
-func ListFirewallPortRules(c *gin.Context) {
-	var rules []models.FirewallPortRule
-	if err := db.DB.Order("id asc").Find(&rules).Error; err != nil {
-		response.Error(c, http.StatusInternalServerError, "查询失败: "+err.Error())
+// GetFirewallSettings GET /api/admin/firewall/settings
+func GetFirewallSettings(c *gin.Context) {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
 		return
 	}
-	response.Success(c, rules)
+	response.Success(c, fw.GetSettings())
 }
 
-// CreateFirewallPortRule POST /api/admin/firewall/port-rules
-func CreateFirewallPortRule(c *gin.Context) {
+// PutFirewallSettings PUT /api/admin/firewall/settings
+func PutFirewallSettings(c *gin.Context) {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
 	var req struct {
-		PublicPort  int    `json:"public_port" binding:"required"`
-		Protocol    string `json:"protocol"`
-		Mode        string `json:"mode"`
-		Description string `json:"description"`
-		Enabled     *bool  `json:"enabled"`
+		EnableFETV4      *bool `json:"enable_fet_v4"`
+		EnableFETV6      *bool `json:"enable_fet_v6"`
+		FETBlockMinutes  *int  `json:"fet_block_minutes"`
+		EnableProxyBlock *bool `json:"enable_proxy_block"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	if req.Protocol == "" {
-		req.Protocol = "tcp"
+	s := fw.GetSettings()
+	s.ID = 1
+	if req.EnableFETV4 != nil {
+		s.EnableFETV4 = *req.EnableFETV4
 	}
-	if req.Mode == "" {
-		req.Mode = "fet_cn_block"
+	if req.EnableFETV6 != nil {
+		s.EnableFETV6 = *req.EnableFETV6
 	}
-	enabled := true
-	if req.Enabled != nil {
-		enabled = *req.Enabled
+	if req.FETBlockMinutes != nil {
+		s.FETBlockMinutes = *req.FETBlockMinutes
 	}
-	rule := models.FirewallPortRule{
-		PublicPort:  req.PublicPort,
-		Protocol:    req.Protocol,
-		Mode:        req.Mode,
-		Description: req.Description,
-		Enabled:     enabled,
+	if req.EnableProxyBlock != nil {
+		s.EnableProxyBlock = *req.EnableProxyBlock
 	}
-	if err := db.DB.Create(&rule).Error; err != nil {
-		response.Error(c, http.StatusInternalServerError, "创建失败: "+err.Error())
+	if err := fw.ApplySettings(s); err != nil {
+		response.Error(c, http.StatusInternalServerError, "保存失败: "+err.Error())
 		return
 	}
-	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadAll()
-	}
-	response.Success(c, rule)
-}
-
-// UpdateFirewallPortRule PUT /api/admin/firewall/port-rules/:id
-func UpdateFirewallPortRule(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil {
-		response.Error(c, http.StatusBadRequest, "无效 ID")
-		return
-	}
-	var rule models.FirewallPortRule
-	if err := db.DB.First(&rule, id).Error; err != nil {
-		response.Error(c, http.StatusNotFound, "规则不存在")
-		return
-	}
-	var req struct {
-		PublicPort  *int    `json:"public_port"`
-		Protocol    *string `json:"protocol"`
-		Mode        *string `json:"mode"`
-		Description *string `json:"description"`
-		Enabled     *bool   `json:"enabled"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
-		return
-	}
-	if req.PublicPort != nil {
-		rule.PublicPort = *req.PublicPort
-	}
-	if req.Protocol != nil {
-		rule.Protocol = *req.Protocol
-	}
-	if req.Mode != nil {
-		rule.Mode = *req.Mode
-	}
-	if req.Description != nil {
-		rule.Description = *req.Description
-	}
-	if req.Enabled != nil {
-		rule.Enabled = *req.Enabled
-	}
-	if err := db.DB.Save(&rule).Error; err != nil {
-		response.Error(c, http.StatusInternalServerError, "更新失败: "+err.Error())
-		return
-	}
-	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadAll()
-	}
-	response.Success(c, rule)
-}
-
-// DeleteFirewallPortRule DELETE /api/admin/firewall/port-rules/:id
-func DeleteFirewallPortRule(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil {
-		response.Error(c, http.StatusBadRequest, "无效 ID")
-		return
-	}
-	if err := db.DB.Delete(&models.FirewallPortRule{}, id).Error; err != nil {
-		response.Error(c, http.StatusInternalServerError, "删除失败: "+err.Error())
-		return
-	}
-	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadAll()
-	}
-	response.Success(c, nil)
+	response.Success(c, fw.GetSettings())
 }
 
 // --- Domain Routes ---
@@ -319,22 +252,16 @@ func DeleteBlockedCIDR(c *gin.Context) {
 	response.Success(c, nil)
 }
 
-// UpdateGeoIP POST /api/admin/firewall/geoip/update
-func UpdateGeoIP(c *gin.Context) {
-	var req struct {
-		URL string `json:"url"`
-	}
-	_ = c.ShouldBindJSON(&req)
+// GetChnCurrentURLs GET /api/admin/firewall/chnroutes/current-urls
+// 返回当前生效的 chnroutes2 更新源 URL。
+func GetChnCurrentURLs(c *gin.Context) {
 	fw := firewall.GlobalManager
 	if fw == nil {
 		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
 		return
 	}
-	if err := fw.UpdateGeoIP(req.URL); err != nil {
-		response.Error(c, http.StatusInternalServerError, "GeoIP 更新失败: "+err.Error())
-		return
-	}
-	response.Success(c, gin.H{"message": "GeoIP 更新成功"})
+	v4, v6 := fw.GetChnURLs()
+	response.Success(c, gin.H{"v4_url": v4, "v6_url": v6})
 }
 
 // UpdateChnRoutes POST /api/admin/firewall/chnroutes/update

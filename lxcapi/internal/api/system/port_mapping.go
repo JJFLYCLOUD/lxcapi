@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/gin-gonic/gin"
 	"lxcapi/internal/db"
+	"lxcapi/internal/firewall"
 	"lxcapi/internal/service"
 	"lxcapi/models"
 	"lxcapi/pkg/logger"
@@ -45,6 +46,12 @@ func AllocatePortMapping(c *gin.Context) {
 
 	ctx := context.Background()
 	pmService := service.NewPortMappingService()
+	// 映射变更后同步防火墙端口检测规则
+	defer func() {
+		if fw := firewall.GlobalManager; fw != nil {
+			go fw.SyncPortsFromMappings()
+		}
+	}()
 
 	if version == "v4" {
 		mapping, err := pmService.AllocateV4Mapping(ctx, req.ContainerName, req.PublicIP, req.PublicIP, req.PublicPort, req.PublicPort, req.ContainerPort, req.ContainerPort, req.Protocol, req.Interface, req.Description)
@@ -85,6 +92,12 @@ func ReleasePortMapping(c *gin.Context) {
 	}
 
 	pmService := service.NewPortMappingService()
+	// 映射释放后同步防火墙端口检测规则
+	defer func() {
+		if fw := firewall.GlobalManager; fw != nil {
+			go fw.SyncPortsFromMappings()
+		}
+	}()
 
 	if version == "v4" {
 		if err := pmService.ReleaseV4Mapping(req.ID); err != nil {

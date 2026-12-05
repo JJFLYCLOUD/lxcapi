@@ -1,5 +1,5 @@
 // Package firewall coordinates the lxcfilter ingress inspection engine,
-// GeoIP CN matcher, egress TPROXY proxy, and nftables rule management.
+// egress TPROXY proxy, and nftables rule management.
 package firewall
 
 import (
@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -21,28 +20,24 @@ import (
 	"lxcapi/pkg/logger"
 )
 
-const (
-	geoIPDefaultURL   = "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/cn.dat"
-	geoIPCachePath    = "data/geoip_cn.dat"
-	geoIPCountryCode  = "cn"
-	geoIPUpdateMaxAge = 24 * time.Hour
-)
+// defaultFETBlockWindow 是未配置 FirewallSettings 时 FET 命中的默认封锁时长。
+const defaultFETBlockWindow = 2 * time.Minute
 
 // Manager is the central controller for all firewall subsystems.
 type Manager struct {
 	mu sync.RWMutex
 
 	ingressEngine *ingress.Engine
-	cnMatcher     *GeoIPMatcher
 	egressRouter  *egress.Router
 	egressProxy   *egress.Server
 
 	bridgeIface  string // LXC bridge iface for TPROXY rules
-	geoIPURL     string
 	chnV4URL     string
 	chnV6URL     string
-	blockWindow  time.Duration
 	enableEgress bool
+
+	// 当前生效的检测设置（来自 firewall_settings 单行表）
+	settings models.FirewallSettings
 
 	// per-port NFQUEUE rule handles (port → nft handles, for pause/resume)
 	portHandles  map[int][]string
@@ -56,28 +51,36 @@ var GlobalManager *Manager
 
 // InitManager initialises the firewall subsystem and starts all engines.
 // Call after ipv4/ipv6 managers have been initialised.
-func InitManager(bridgeIface, geoIPURL string, enableEgress bool) error {
-	return InitManagerFull(bridgeIface, geoIPURL, "", "", 90*time.Second, enableEgress)
+func InitManager(bridgeIface string, enableEgress bool) error {
+	return InitManagerFull(bridgeIface, "", "", enableEgress)
 }
 
-// InitManagerFull is the full constructor used when chnroutes2 URLs and block window are configured.
-func InitManagerFull(bridgeIface, geoIPURL, chnV4URL, chnV6URL string, blockWindow time.Duration, enableEgress bool) error {
+// InitManagerFull is the full constructor used when chnroutes2 URLs are configured.
+func InitManagerFull(bridgeIface, chnV4URL, chnV6URL string, enableEgress bool) error {
 	if chnV4URL == "" {
 		chnV4URL = DefaultChnV4URL
 	}
 	if chnV6URL == "" {
 		chnV6URL = DefaultChnV6URL
 	}
-	if blockWindow <= 0 {
-		blockWindow = 90 * time.Second
+
+	// Custom CNIP source URLs previously saved via the admin panel take
+	// precedence over defaults (but not over config.yaml explicit values).
+	if chnV4URL == DefaultChnV4URL || chnV6URL == DefaultChnV6URL {
+		if savedV4, savedV6, ok := loadChnURLs(); ok {
+			if chnV4URL == DefaultChnV4URL && savedV4 != "" {
+				chnV4URL = savedV4
+			}
+			if chnV6URL == DefaultChnV6URL && savedV6 != "" {
+				chnV6URL = savedV6
+			}
+		}
 	}
 
 	m := &Manager{
 		bridgeIface:  bridgeIface,
-		geoIPURL:     geoIPURL,
 		chnV4URL:     chnV4URL,
 		chnV6URL:     chnV6URL,
-		blockWindow:  blockWindow,
 		enableEgress: enableEgress,
 		portHandles:  make(map[int][]string),
 		portProtocol: make(map[int]string),
@@ -94,15 +97,7 @@ func InitManagerFull(bridgeIface, geoIPURL, chnV4URL, chnV6URL string, blockWind
 		logger.Warn("防火墙: blocked-CIDR 集合创建失败: %v", err)
 	}
 
-	// 2. Load GeoIP (cn.dat, used for FET hit srcIP check)
-	cnMatcher, err := m.loadOrFetchGeoIP()
-	if err != nil {
-		logger.Warn("防火墙 GeoIP 加载失败，将以无 CN 名单模式运行: %v", err)
-	} else {
-		m.cnMatcher = cnMatcher
-	}
-
-	// 3. Load chnroutes2 CNIP set into nftables (kernel-side CN IP list)
+	// 2. Load chnroutes2 CNIP set into nftables (kernel-side CN IP list)
 	if err := m.syncCNIPFromCache(); err != nil {
 		logger.Warn("防火墙: CNIP 集合加载失败，尝试后台下载: %v", err)
 		go func() {
@@ -112,36 +107,41 @@ func InitManagerFull(bridgeIface, geoIPURL, chnV4URL, chnV6URL string, blockWind
 		}()
 	}
 
-	// 4. Ingress engine
+	// 3. Ingress engine
 	engine := ingress.NewEngine()
-	if m.cnMatcher != nil {
-		engine.SetCNMatcher(m.cnMatcher)
-	}
 	// Wire FET-hit callback: engine calls back into Manager to pause port queue
 	engine.SetFETHitCallback(func(port int) {
 		m.onFETHit(port)
 	})
 	m.ingressEngine = engine
 
-	// 5. Load ingress rules from DB and push nftables rules
-	if err := m.reloadIngressRules(); err != nil {
+	// 4. Load FirewallSettings and sync ingress rules from port mappings
+	var s models.FirewallSettings
+	if err := db.DB.First(&s).Error; err != nil {
+		// No row yet — create default row (ID=1)
+		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2}
+		db.DB.Create(&s)
+	}
+	m.settings = s
+	engine.SetFlags(s.EnableFETV4 || s.EnableFETV6, s.EnableProxyBlock)
+	if err := m.SyncPortsFromMappings(); err != nil {
 		logger.Warn("防火墙入站规则加载失败: %v", err)
 	}
 
-	// 6. Sync blocked CIDRs
+	// 5. Sync blocked CIDRs
 	if err := m.reloadBlockedCIDRs(); err != nil {
 		logger.Warn("防火墙封锁名单加载失败: %v", err)
 	}
 
-	// 7. Start ingress NFQUEUE engine
+	// 6. Start ingress NFQUEUE engine
 	if err := engine.Start(); err != nil {
 		logger.Warn("防火墙 NFQUEUE 引擎启动失败（需 Linux + CAP_NET_ADMIN）: %v", err)
 	}
 
-	// 8. Start cleanup goroutine (restores paused ports after block window expires)
+	// 7. Start cleanup goroutine (restores paused ports after block window expires)
 	go m.pausedPortCleanup()
 
-	// 9. Egress proxy (optional)
+	// 8. Egress proxy (optional)
 	if enableEgress {
 		router := egress.NewRouter()
 		m.egressRouter = router
@@ -185,7 +185,7 @@ func (m *Manager) Stop() {
 
 // ReloadAll re-reads all rules from the database and rebuilds nftables rules.
 func (m *Manager) ReloadAll() {
-	if err := m.reloadIngressRules(); err != nil {
+	if err := m.SyncPortsFromMappings(); err != nil {
 		logger.Warn("防火墙入站规则重载失败: %v", err)
 	}
 	if err := m.reloadBlockedCIDRs(); err != nil {
@@ -198,82 +198,49 @@ func (m *Manager) ReloadAll() {
 	}
 }
 
-// UpdateGeoIP downloads a new GeoIP dat from url (empty = default) and reloads the CN matcher.
-func (m *Manager) UpdateGeoIP(url string) error {
-	if url == "" {
-		url = m.geoIPURL
-	}
-	if url == "" {
-		url = geoIPDefaultURL
-	}
-
-	logger.Info("防火墙: 正在从 %s 更新 GeoIP...", url)
-	data, err := downloadFile(url)
-	if err != nil {
-		return fmt.Errorf("下载 GeoIP 失败: %w", err)
-	}
-	matcher, err := LoadGeoIPFromBytes(data, geoIPCountryCode)
-	if err != nil {
-		return fmt.Errorf("解析 GeoIP 失败: %w", err)
-	}
-
-	// Cache to disk
-	if err := os.MkdirAll(filepath.Dir(geoIPCachePath), 0750); err == nil {
-		_ = os.WriteFile(geoIPCachePath, data, 0640)
-	}
-
-	m.mu.Lock()
-	m.cnMatcher = matcher
-	m.mu.Unlock()
-
-	if m.ingressEngine != nil {
-		m.ingressEngine.SetCNMatcher(matcher)
-	}
-	logger.OK("防火墙 GeoIP 更新完成 (IPv4: %d, IPv6: %d)", len(matcher.N4), len(matcher.N6))
-	return nil
-}
-
 // --- internal helpers ---
 
-func (m *Manager) loadOrFetchGeoIP() (*GeoIPMatcher, error) {
-	// Try local cache first (if fresh enough)
-	if data, err := os.ReadFile(geoIPCachePath); err == nil {
-		if info, err := os.Stat(geoIPCachePath); err == nil && time.Since(info.ModTime()) < geoIPUpdateMaxAge*7 {
-			if matcher, err := LoadGeoIPFromBytes(data, geoIPCountryCode); err == nil {
-				logger.OK("防火墙: 从缓存加载 GeoIP (IPv4: %d, IPv6: %d)", len(matcher.N4), len(matcher.N6))
-				return matcher, nil
-			}
-		}
-	}
-
-	// Download
-	url := m.geoIPURL
-	if url == "" {
-		url = geoIPDefaultURL
-	}
-	data, err := downloadFile(url)
-	if err != nil {
-		// Fall back to stale cache
-		if cached, cerr := os.ReadFile(geoIPCachePath); cerr == nil {
-			if matcher, merr := LoadGeoIPFromBytes(cached, geoIPCountryCode); merr == nil {
-				logger.Warn("防火墙: 下载 GeoIP 失败，使用旧缓存: %v", err)
-				return matcher, nil
-			}
-		}
-		return nil, err
-	}
-
-	if err := os.MkdirAll(filepath.Dir(geoIPCachePath), 0750); err == nil {
-		_ = os.WriteFile(geoIPCachePath, data, 0640)
-	}
-
-	return LoadGeoIPFromBytes(data, geoIPCountryCode)
-}
-
-func (m *Manager) reloadIngressRules() error {
-	var rules []models.FirewallPortRule
-	if err := db.DB.Where("enabled = ?", true).Find(&rules).Error; err != nil {
+// SyncPortsFromMappings 从 port_mapping_v4/v6 读取所有公网端口，
+// 根据当前 settings（enable_fet_v4/v6、enable_proxy_block）重建 NFQUEUE 规则。
+// 任一开关开启时端口挂 NFQUEUE 送检；全部关闭时不挂规则。
+// 端口映射增删后应调用此方法。
+func (m *Manager) SyncPortsFromMappings() error {
+	var mappingsV4 []models.PortMappingV4
+	var mappingsV6 []models.PortMappingV6
+	if err := db.DB.Find(&mappingsV4).Error; err != nil {
 		return err
+	}
+	if err := db.DB.Find(&mappingsV6).Error; err != nil {
+		return err
+	}
+
+	m.mu.RLock()
+	settings := m.settings
+	m.mu.RUnlock()
+
+	// FET 检测按 family 区分：v4 开关只覆盖 IPv4 映射端口，v6 同理。
+	// proxy_block 覆盖全部映射端口。
+	fetEnabled := settings.EnableFETV4 || settings.EnableFETV6
+	anyDetection := fetEnabled || settings.EnableProxyBlock
+
+	// 收集需要挂 NFQUEUE 的端口（去重）
+	portSet := map[int]bool{}
+	if anyDetection {
+		if settings.EnableFETV4 || settings.EnableProxyBlock {
+			for _, p := range mappingsV4 {
+				portSet[p.PublicPort] = true
+			}
+		}
+		if settings.EnableFETV6 || settings.EnableProxyBlock {
+			for _, p := range mappingsV6 {
+				portSet[p.PublicPort] = true
+			}
+		}
+	}
+
+	ports := make([]int, 0, len(portSet))
+	for p := range portSet {
+		ports = append(ports, p)
 	}
 
 	// Rebuild nftables NFQUEUE rules
@@ -284,37 +251,66 @@ func (m *Manager) reloadIngressRules() error {
 	AddCNBlockRules()
 	AddBlockedDropRules()
 
-	// Add NFQUEUE rules and record handles per port
 	m.mu.Lock()
 	m.portHandles = make(map[int][]string)
 	m.portProtocol = make(map[int]string)
+	for _, port := range ports {
+		// v6 映射端口使用 tcp；实际同时覆盖 v4/v6 相同端口号
+		handles, err := AddPortQueueRule(port, "tcp")
+		if err != nil {
+			logger.Warn("防火墙: 添加端口 %d NFQUEUE 规则失败: %v", port, err)
+		}
+		m.portHandles[port] = handles
+		m.portProtocol[port] = "tcp"
+	}
+	// 同步端口封锁记录：已不在映射表的端口清除封锁
+	for port := range m.pausedPorts {
+		if !portSet[port] {
+			delete(m.pausedPorts, port)
+		}
+	}
 	m.mu.Unlock()
 
-	for _, r := range rules {
-		handles, err := AddPortQueueRule(r.PublicPort, r.Protocol)
-		if err != nil {
-			logger.Warn("防火墙: 添加端口 %d NFQUEUE 规则失败: %v", r.PublicPort, err)
-		}
-		m.mu.Lock()
-		m.portHandles[r.PublicPort] = handles
-		m.portProtocol[r.PublicPort] = r.Protocol
-		m.mu.Unlock()
-	}
-
 	if m.ingressEngine != nil {
-		engineRules := make([]*ingress.Rule, 0, len(rules))
-		for _, r := range rules {
-			engineRules = append(engineRules, &ingress.Rule{
-				Port:     r.PublicPort,
-				Protocol: r.Protocol,
-				Mode:     r.Mode,
-				Enabled:  r.Enabled,
-			})
-		}
-		m.ingressEngine.SetRules(engineRules)
+		m.ingressEngine.SetPorts(ports)
+		m.ingressEngine.SetFlags(settings.EnableFETV4 || settings.EnableFETV6, settings.EnableProxyBlock)
 	}
-	logger.Info("防火墙: 已加载 %d 条入站规则", len(rules))
+	logger.Info("防火墙: 已同步 %d 个映射端口的检测规则 (FETv4=%v FETv6=%v proxy=%v)",
+		len(ports), settings.EnableFETV4, settings.EnableFETV6, settings.EnableProxyBlock)
 	return nil
+}
+
+// ApplySettings 保存新设置并热更新引擎 flag 和 NFQUEUE 规则。
+// 由 admin settings API 调用；防火墙无需重启。
+func (m *Manager) ApplySettings(s models.FirewallSettings) error {
+	if s.FETBlockMinutes <= 0 {
+		s.FETBlockMinutes = 2
+	}
+	if err := db.DB.Save(&s).Error; err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.settings = s
+	m.mu.Unlock()
+	return m.SyncPortsFromMappings()
+}
+
+// GetSettings 返回当前生效的检测设置。
+func (m *Manager) GetSettings() models.FirewallSettings {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.settings
+}
+
+// fetBlockWindow 返回 FET 命中封锁时长（由 fet_block_minutes 决定）。
+func (m *Manager) fetBlockWindow() time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	minutes := m.settings.FETBlockMinutes
+	if minutes <= 0 {
+		minutes = 2
+	}
+	return time.Duration(minutes) * time.Minute
 }
 
 func (m *Manager) reloadEgressRoutes() error {
@@ -400,7 +396,7 @@ func InitBlockedPortSet() error {
 }
 
 // AddCNBlockRules 在 forward 链添加"CNIP 访问 blocked_ports 中端口则 drop"规则。
-// reloadIngressRules flush 链后需重新调用。
+// SyncPortsFromMappings flush 链后需重新调用。
 func AddCNBlockRules() {
 	cmds := [][]string{
 		{"insert", "rule", "inet", filterTable, filterChain,
@@ -507,8 +503,10 @@ func (m *Manager) onFETHit(port int) {
 		proto = "tcp"
 	}
 
+	blockWindow := m.fetBlockWindow()
+
 	// Add to nftables blocked_ports (kernel drops @cnip4/@cnip6 traffic to this port)
-	if err := AddBlockedPort(port, m.blockWindow); err != nil {
+	if err := AddBlockedPort(port, blockWindow); err != nil {
 		logger.Warn("防火墙: blocked_ports 写入失败(port=%d): %v", port, err)
 	}
 
@@ -517,10 +515,10 @@ func (m *Manager) onFETHit(port int) {
 
 	// Record expiry so cleanup goroutine can resume
 	m.mu.Lock()
-	m.pausedPorts[port] = time.Now().Add(m.blockWindow)
+	m.pausedPorts[port] = time.Now().Add(blockWindow)
 	m.mu.Unlock()
 
-	logger.Info("防火墙: 端口 %d FET 命中，已封锁中国 IP 访问 %v", port, m.blockWindow)
+	logger.Info("防火墙: 端口 %d FET 命中，已封锁中国 IP 访问 %v", port, blockWindow)
 }
 
 // pausedPortCleanup watches pausedPorts and re-enables NFQUEUE rules after expiry.
@@ -577,12 +575,28 @@ func (m *Manager) PausedPorts() map[int]time.Time {
 
 // UpdateCNIPSet downloads chnroutes2 and syncs the cnip4/cnip6 nftables sets.
 // Pass empty strings to use configured/default URLs.
+// Custom URLs are persisted to data/chnroutes_urls.json so they survive restarts.
 func (m *Manager) UpdateCNIPSet(v4URL, v6URL string) error {
 	if v4URL == "" {
 		v4URL = m.chnV4URL
 	}
 	if v6URL == "" {
 		v6URL = m.chnV6URL
+	}
+	if v4URL == "" {
+		v4URL = DefaultChnV4URL
+	}
+	if v6URL == "" {
+		v6URL = DefaultChnV6URL
+	}
+
+	// Persist custom sources (only non-default explicit URLs are stored)
+	if v4URL != DefaultChnV4URL || v6URL != DefaultChnV6URL {
+		m.mu.Lock()
+		m.chnV4URL = v4URL
+		m.chnV6URL = v6URL
+		m.mu.Unlock()
+		m.persistChnURLs(v4URL, v6URL)
 	}
 
 	logger.Info("防火墙: 正在从 chnroutes2 更新 CNIP 集合...")
@@ -641,4 +655,47 @@ func (m *Manager) syncCNIPFromCache() error {
 		return fmt.Errorf("缓存文件内容为空")
 	}
 	return SyncCNIPSet(allCIDRs)
+}
+
+const chnURLsPath = "data/chnroutes_urls.json"
+
+// persistChnURLs saves custom CNIP source URLs to disk so they survive restarts.
+func (m *Manager) persistChnURLs(v4URL, v6URL string) {
+	type stored struct {
+		V4URL string `json:"v4_url"`
+		V6URL string `json:"v6_url"`
+	}
+	data, _ := json.Marshal(stored{V4URL: v4URL, V6URL: v6URL})
+	_ = os.MkdirAll("data", 0750)
+	_ = os.WriteFile(chnURLsPath, data, 0640)
+}
+
+// loadChnURLs reads persisted custom CNIP source URLs.
+func loadChnURLs() (v4URL, v6URL string, ok bool) {
+	data, err := os.ReadFile(chnURLsPath)
+	if err != nil {
+		return "", "", false
+	}
+	var stored struct {
+		V4URL string `json:"v4_url"`
+		V6URL string `json:"v6_url"`
+	}
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return "", "", false
+	}
+	return stored.V4URL, stored.V6URL, true
+}
+
+// GetChnURLs returns the currently active CNIP source URLs.
+func (m *Manager) GetChnURLs() (v4URL, v6URL string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	v4, v6 := m.chnV4URL, m.chnV6URL
+	if v4 == "" {
+		v4 = DefaultChnV4URL
+	}
+	if v6 == "" {
+		v6 = DefaultChnV6URL
+	}
+	return v4, v6
 }

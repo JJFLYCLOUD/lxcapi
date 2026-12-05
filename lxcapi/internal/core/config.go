@@ -21,8 +21,6 @@ type Config struct {
 type FirewallConfig struct {
 	// Enable 总开关；关闭时不初始化任何 nftables/NFQUEUE/TPROXY
 	Enable bool `yaml:"enable"`
-	// GeoIPURL 中国 IP 名单数据源（v2ray geoip .dat 格式）
-	GeoIPURL string `yaml:"geoip_url"`
 	// BridgeIface LXC bridge 网卡名（TPROXY 出站规则用，如 incusbr0）
 	BridgeIface string `yaml:"bridge_iface"`
 	// EnableEgress 启用出站域名分流（TPROXY 透明代理）
@@ -31,8 +29,6 @@ type FirewallConfig struct {
 	ChnRoutesV4URL string `yaml:"chnroutes_url_v4"`
 	// ChnRoutesV6URL chnroutes2 IPv6 CIDR 列表 URL（空=使用内置默认值）
 	ChnRoutesV6URL string `yaml:"chnroutes_url_v6"`
-	// BlockWindow FET 命中后封锁端口的持续时间（如 "90s"、"5m"）
-	BlockWindow string `yaml:"block_window"`
 }
 
 type SystemConfig struct {

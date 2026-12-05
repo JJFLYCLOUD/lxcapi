@@ -1,0 +1,671 @@
+{{define "admin/admin_firewall.html"}}
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>管理后台 - LXC容器管理系统 - 防火墙</title>
+
+    <link href="/static/css/daisyui.min.css" rel="stylesheet">
+    <script src="/static/js/tailwindcss.js"></script>
+    <script src="/static/js/jquery.min.js"></script>
+
+    <style>
+        :root { --content-opacity: 85; }
+        .content-box {
+            background-color: rgba(255, 255, 255, calc(var(--content-opacity) / 100)) !important;
+        }
+        .toggle-loading { opacity: 0.5; pointer-events: none; }
+        .section-card { margin-bottom: 1.5rem; }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col">
+    {{template "admin/admin_header.html" .}}
+
+    <div class="flex-1 relative" style="background-color: #f9fafb;">
+        <div class="relative container mx-auto px-4 py-8 pb-12">
+
+            <!-- 页面标题 -->
+            <div class="flex flex-col lg:flex-row lg:justify-between lg:items-center gap-4 mb-6">
+                <div class="px-4 py-3 rounded-lg shadow-sm" style="background-color: rgba(255, 255, 255, 0.85);">
+                    <h1 class="text-2xl lg:text-3xl font-bold text-gray-800 flex items-center gap-3">
+                        <span class="iconify text-blue-600" data-icon="mdi:shield-check" data-width="28"></span>
+                        防火墙管理
+                    </h1>
+                    <p class="text-sm lg:text-base text-gray-600 mt-1">nftables 入站检测 / 出站域名分流 / GeoIP 封锁</p>
+                </div>
+                <div class="flex gap-2">
+                    <button onclick="refreshAll()" class="px-3 py-2 text-xs font-medium text-gray-700 content-box hover:bg-gray-50 border border-gray-200 rounded-lg transition flex items-center gap-1.5">
+                        <span class="iconify" data-icon="mdi:refresh" data-width="14"></span>
+                        刷新全部
+                    </button>
+                </div>
+            </div>
+
+            <!-- ① 状态概览 -->
+            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                        <span class="iconify text-blue-500" data-icon="mdi:information-outline" data-width="18"></span>
+                        防火墙状态
+                    </h2>
+                </div>
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-3" id="statusCards">
+                    <div class="bg-gray-50 rounded-lg p-3 text-center">
+                        <div class="text-xs text-gray-500 mb-1">总开关</div>
+                        <div id="stat-enabled" class="text-sm font-semibold text-gray-400">检测中…</div>
+                    </div>
+                    <div class="bg-gray-50 rounded-lg p-3 text-center">
+                        <div class="text-xs text-gray-500 mb-1">检测状态</div>
+                        <div id="stat-port-rules" class="text-sm font-semibold text-gray-400">—</div>
+                    </div>
+                    <div class="bg-gray-50 rounded-lg p-3 text-center">
+                        <div class="text-xs text-gray-500 mb-1">当前封锁端口</div>
+                        <div id="stat-blocked-ports" class="text-sm font-semibold text-gray-400">—</div>
+                    </div>
+                    <div class="bg-gray-50 rounded-lg p-3 text-center">
+                        <div class="text-xs text-gray-500 mb-1">封锁 CIDR</div>
+                        <div id="stat-blocked-cidrs" class="text-sm font-semibold text-gray-400">—</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ② CNIP 数据更新 -->
+            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                        <span class="iconify text-purple-500" data-icon="mdi:earth" data-width="18"></span>
+                        CNIP 数据源（chnroutes2）
+                    </h2>
+                </div>
+                <div class="text-xs text-gray-500 mb-3">中国 IP 名单，用于 FET 命中后的端口封锁（nftables cnip4/cnip6 集合）。可自定义更新源，留空使用默认。</div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div class="bg-gray-50 rounded-lg p-3">
+                        <div class="text-xs font-medium text-gray-700 mb-1">IPv4 源 URL</div>
+                        <div class="flex gap-2 items-center">
+                            <input type="text" id="chnV4Url" placeholder="留空使用默认" class="input input-bordered input-xs flex-1">
+                            <span id="chnV4Current" class="text-xs text-gray-400 max-w-32 truncate" title=""></span>
+                        </div>
+                    </div>
+                    <div class="bg-gray-50 rounded-lg p-3">
+                        <div class="text-xs font-medium text-gray-700 mb-1">IPv6 源 URL</div>
+                        <div class="flex gap-2 items-center">
+                            <input type="text" id="chnV6Url" placeholder="留空使用默认" class="input input-bordered input-xs flex-1">
+                            <span id="chnV6Current" class="text-xs text-gray-400 max-w-32 truncate" title=""></span>
+                        </div>
+                    </div>
+                </div>
+                <div class="mt-3 flex items-center gap-2">
+                    <button onclick="updateChnRoutes()" class="btn btn-xs btn-secondary">立即更新</button>
+                    <span id="chnroutesStatus" class="text-xs text-gray-400"></span>
+                </div>
+            </div>
+
+            <!-- ③ 检测设置 -->
+            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                        <span class="iconify text-orange-500" data-icon="mdi:shield-search" data-width="18"></span>
+                        入站检测设置
+                        <span class="badge badge-xs badge-ghost ml-1" id="detectedPortsCount">—</span>
+                    </h2>
+                </div>
+                <div class="space-y-3">
+                    <!-- FET v4 -->
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <div class="text-xs font-medium text-gray-700">FET 检测（IPv4 映射端口）</div>
+                            <div class="text-xs text-gray-400">检测到全加密代理流量后封锁来源中国 IP N 分钟</div>
+                        </div>
+                        <input type="checkbox" id="toggleFETV4" class="toggle toggle-sm toggle-primary"
+                            onchange="saveSetting('enable_fet_v4', this.checked, this)">
+                    </div>
+                    <!-- FET v6 -->
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <div class="text-xs font-medium text-gray-700">FET 检测（IPv6 映射端口）</div>
+                            <div class="text-xs text-gray-400">检测到全加密代理流量后封锁来源中国 IP N 分钟</div>
+                        </div>
+                        <input type="checkbox" id="toggleFETV6" class="toggle toggle-sm toggle-primary"
+                            onchange="saveSetting('enable_fet_v6', this.checked, this)">
+                    </div>
+                    <!-- 封锁时长 -->
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <div class="text-xs font-medium text-gray-700">FET 封锁时长（分钟）</div>
+                            <div class="text-xs text-gray-400">FET 命中后封锁中国 IP 访问该端口的持续时间</div>
+                        </div>
+                        <input type="number" id="inputBlockMinutes" min="1" max="1440"
+                            class="input input-bordered input-xs w-20 text-center"
+                            onblur="saveBlockMinutes()" onkeydown="if(event.key==='Enter')saveBlockMinutes()">
+                    </div>
+                    <!-- 代理屏蔽 -->
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <div class="text-xs font-medium text-gray-700">屏蔽代理协议（全部映射端口）</div>
+                            <div class="text-xs text-gray-400">直接丢弃 SOCKS/HTTP CONNECT 代理明文握手包</div>
+                        </div>
+                        <input type="checkbox" id="toggleProxyBlock" class="toggle toggle-sm toggle-warning"
+                            onchange="saveSetting('enable_proxy_block', this.checked, this)">
+                    </div>
+                </div>
+            </div>
+
+            <!-- ④ 当前封锁端口 -->
+            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                        <span class="iconify text-red-500" data-icon="mdi:lock-clock" data-width="18"></span>
+                        当前临时封锁端口
+                        <span class="badge badge-xs badge-ghost ml-1" id="blockedPortsCount">0</span>
+                    </h2>
+                    <button onclick="loadBlockedPorts()" class="btn btn-xs btn-ghost">
+                        <span class="iconify" data-icon="mdi:refresh" data-width="14"></span>
+                        刷新
+                    </button>
+                </div>
+                <div id="blockedPortsTable">
+                    <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
+                </div>
+            </div>
+
+            <!-- ⑤ 封锁 CIDR -->
+            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                        <span class="iconify text-red-600" data-icon="mdi:ip-network-outline" data-width="18"></span>
+                        永久封锁 CIDR
+                        <span class="badge badge-xs badge-ghost ml-1" id="blockedCidrsCount">0</span>
+                    </h2>
+                    <button onclick="showCidrModal()" class="btn btn-xs btn-primary">
+                        <span class="iconify" data-icon="mdi:plus" data-width="14"></span>
+                        新增 CIDR
+                    </button>
+                </div>
+                <div id="blockedCidrsTable">
+                    <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
+                </div>
+            </div>
+
+            <!-- ⑥ 出站域名路由 -->
+            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                        <span class="iconify text-green-600" data-icon="mdi:routes" data-width="18"></span>
+                        出站域名路由（TPROXY）
+                        <span class="badge badge-xs badge-ghost ml-1" id="domainRoutesCount">0</span>
+                    </h2>
+                    <button onclick="showDomainRouteModal()" class="btn btn-xs btn-primary">
+                        <span class="iconify" data-icon="mdi:plus" data-width="14"></span>
+                        新增路由
+                    </button>
+                </div>
+                <div id="domainRoutesTable">
+                    <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
+                </div>
+            </div>
+
+        </div>
+    </div>
+
+    {{template "admin/admin_footer.html" .}}
+
+    <!-- 封锁 CIDR Modal -->
+    <dialog id="cidrModal" class="modal">
+        <div class="modal-box max-w-md">
+            <h3 class="font-bold text-base mb-4">新增封锁 CIDR</h3>
+            <form id="cidrForm" class="space-y-3">
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text text-xs">CIDR</span></label>
+                    <input type="text" id="cidrValue" class="input input-bordered input-sm font-mono" placeholder="如 1.2.3.0/24 或 2001:db8::/32" required>
+                </div>
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text text-xs">来源</span></label>
+                    <input type="text" id="cidrSource" class="input input-bordered input-sm" placeholder="manual" value="manual">
+                </div>
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text text-xs">备注</span></label>
+                    <input type="text" id="cidrComment" class="input input-bordered input-sm" placeholder="可选">
+                </div>
+                <div class="modal-action mt-2">
+                    <button type="button" onclick="document.getElementById('cidrModal').close()" class="btn btn-sm">取消</button>
+                    <button type="submit" class="btn btn-sm btn-primary">保存</button>
+                </div>
+            </form>
+        </div>
+        <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
+    </dialog>
+
+    <!-- 域名路由 Modal -->
+    <dialog id="domainRouteModal" class="modal">
+        <div class="modal-box max-w-lg">
+            <h3 class="font-bold text-base mb-4" id="domainRouteModalTitle">新增出站域名路由</h3>
+            <form id="domainRouteForm" class="space-y-3">
+                <input type="hidden" id="drId">
+                <div class="grid grid-cols-2 gap-3">
+                    <div class="form-control">
+                        <label class="label py-1"><span class="label-text text-xs">规则名称</span></label>
+                        <input type="text" id="drName" class="input input-bordered input-sm" placeholder="如 direct-cn" required>
+                    </div>
+                    <div class="form-control">
+                        <label class="label py-1"><span class="label-text text-xs">优先级（数字小优先）</span></label>
+                        <input type="number" id="drPriority" class="input input-bordered input-sm" value="100" min="0">
+                    </div>
+                </div>
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text text-xs">域名列表（逗号/换行分隔，支持 * 通配）</span></label>
+                    <textarea id="drDomains" class="textarea textarea-bordered h-20 text-xs font-mono" placeholder="*.example.com&#10;google.com" required></textarea>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                    <div class="form-control">
+                        <label class="label py-1"><span class="label-text text-xs">动作</span></label>
+                        <select id="drAction" class="select select-bordered select-sm">
+                            <option value="route">路由（TPROXY）</option>
+                            <option value="direct">直连</option>
+                            <option value="block">封锁</option>
+                        </select>
+                    </div>
+                    <div class="form-control">
+                        <label class="label py-1"><span class="label-text text-xs">IP 族</span></label>
+                        <select id="drIPFamily" class="select select-bordered select-sm">
+                            <option value="as_is">保持原样</option>
+                            <option value="ipv4">强制 IPv4</option>
+                            <option value="ipv6">强制 IPv6</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text text-xs">出口网卡（留空使用默认）</span></label>
+                    <input type="text" id="drInterface" class="input input-bordered input-sm" placeholder="如 eth0">
+                </div>
+                <div class="form-control">
+                    <label class="label cursor-pointer py-1 justify-start gap-3">
+                        <input type="checkbox" id="drEnabled" class="checkbox checkbox-sm checkbox-primary" checked>
+                        <span class="label-text text-xs">启用此路由</span>
+                    </label>
+                </div>
+                <div class="modal-action mt-2">
+                    <button type="button" onclick="document.getElementById('domainRouteModal').close()" class="btn btn-sm">取消</button>
+                    <button type="submit" class="btn btn-sm btn-primary">保存</button>
+                </div>
+            </form>
+        </div>
+        <form method="dialog" class="modal-backdrop"><button>关闭</button></form>
+    </dialog>
+
+<script>
+// ───────────────────────────── 初始化 ─────────────────────────────
+$(document).ready(function() {
+    refreshAll();
+    setInterval(loadBlockedPorts, 15000);
+});
+
+function refreshAll() {
+    loadFirewallSettings();
+    loadBlockedPorts();
+    loadBlockedCidrs();
+    loadDomainRoutes();
+    loadChnCurrentURLs();
+}
+
+// ───────────────────────────── toast ─────────────────────────────
+function toast(type, msg) {
+    if (typeof showToast === 'function') {
+        showToast(type, msg);
+    } else {
+        alert(msg);
+    }
+}
+
+// ───────────────────── ① 检测设置 ─────────────────────────────
+function loadFirewallSettings() {
+    $.get('/api/admin/firewall/settings', function(res) {
+        if (res.code !== 200) return;
+        const s = res.data;
+        $('#toggleFETV4').prop('checked', s.enable_fet_v4);
+        $('#toggleFETV6').prop('checked', s.enable_fet_v6);
+        $('#toggleProxyBlock').prop('checked', s.enable_proxy_block);
+        $('#inputBlockMinutes').val(s.fet_block_minutes || 2);
+        // 更新统计：显示受检测的端口数（由后端推断）
+        const anyOn = s.enable_fet_v4 || s.enable_fet_v6 || s.enable_proxy_block;
+        $('#detectedPortsCount').text(anyOn ? '已启用' : '已关闭');
+        const statLabel = anyOn ? '已启用' : '已关闭';
+        $('#stat-port-rules').text(statLabel).removeClass('text-gray-400 text-blue-600 text-green-600')
+            .addClass(anyOn ? 'text-green-600' : 'text-gray-400');
+    });
+}
+
+function saveSetting(key, value, el) {
+    $(el).addClass('toggle-loading');
+    const payload = {};
+    payload[key] = value;
+    $.ajax({
+        url: '/api/admin/firewall/settings',
+        method: 'PUT',
+        contentType: 'application/json',
+        data: JSON.stringify(payload),
+        success: function(res) {
+            $(el).removeClass('toggle-loading');
+            if (res.code === 200) {
+                toast('success', value ? '已开启' : '已关闭');
+                loadFirewallSettings();
+            } else {
+                $(el).prop('checked', !value);
+                toast('error', res.message || '保存失败');
+            }
+        },
+        error: function() {
+            $(el).removeClass('toggle-loading').prop('checked', !value);
+            toast('error', '网络错误');
+        }
+    });
+}
+
+function saveBlockMinutes() {
+    const val = parseInt($('#inputBlockMinutes').val());
+    if (isNaN(val) || val < 1) { toast('error', '请输入 ≥1 的整数分钟数'); return; }
+    $.ajax({
+        url: '/api/admin/firewall/settings',
+        method: 'PUT',
+        contentType: 'application/json',
+        data: JSON.stringify({ fet_block_minutes: val }),
+        success: function(res) {
+            if (res.code === 200) toast('success', '封锁时长已保存');
+            else toast('error', res.message || '保存失败');
+        },
+        error: function() { toast('error', '网络错误'); }
+    });
+}
+
+// ───────────────────── ② 当前封锁端口 ─────────────────────────────
+function loadBlockedPorts() {
+    $.get('/api/admin/firewall/blocked-ports', function(res) {
+        if (res.code !== 200) {
+            if (res.message && res.message.indexOf('未初始化') !== -1) {
+                $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">防火墙未启用（config.yaml firewall.enable: false）</div>');
+                $('#stat-enabled').text('已禁用').removeClass('text-gray-400').addClass('text-red-500');
+            }
+            return;
+        }
+        $('#stat-enabled').text('运行中').removeClass('text-gray-400').addClass('text-green-600');
+        const ports = res.data || [];
+        $('#blockedPortsCount').text(ports.length);
+        $('#stat-blocked-ports').text(ports.length + ' 个').removeClass('text-gray-400').addClass(ports.length ? 'text-red-600' : 'text-green-600');
+        if (!ports.length) {
+            $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">当前无封锁端口</div>');
+            return;
+        }
+        // 按端口排序
+        ports.sort(function(a, b) { return a.port - b.port; });
+        let html = '<div class="overflow-x-auto"><table class="table table-xs w-full">';
+        html += '<thead><tr class="text-xs text-gray-500"><th>端口</th><th>到期时间（UTC）</th><th>剩余</th></tr></thead><tbody>';
+        const now = Date.now();
+        ports.forEach(function(p) {
+            const exp = new Date(p.expires_at);
+            const rem = Math.max(0, Math.floor((exp - now) / 1000));
+            const remStr = rem >= 60 ? Math.floor(rem / 60) + ' 分 ' + (rem % 60) + ' 秒' : rem + ' 秒';
+            html += `<tr>
+                <td class="font-mono font-semibold">${p.port}</td>
+                <td class="font-mono text-xs">${p.expires_at}</td>
+                <td class="text-orange-600 text-xs">${remStr}</td>
+            </tr>`;
+        });
+        html += '</tbody></table></div>';
+        $('#blockedPortsTable').html(html);
+    }).fail(function() {
+        $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">加载失败</div>');
+    });
+}
+
+// ───────────────────── ③ 封锁 CIDR ─────────────────────────────
+let blockedCidrs = [];
+
+function loadBlockedCidrs() {
+    $.get('/api/admin/firewall/blocked-cidrs', function(res) {
+        if (res.code !== 200) return;
+        blockedCidrs = res.data || [];
+        $('#blockedCidrsCount').text(blockedCidrs.length);
+        $('#stat-blocked-cidrs').text(blockedCidrs.length + ' 条').removeClass('text-gray-400').addClass('text-gray-700');
+        renderBlockedCidrs();
+    });
+}
+
+function renderBlockedCidrs() {
+    if (!blockedCidrs.length) {
+        $('#blockedCidrsTable').html('<div class="p-4 text-center text-gray-400 text-sm">暂无封锁 CIDR</div>');
+        return;
+    }
+    let html = '<div class="overflow-x-auto"><table class="table table-xs w-full">';
+    html += '<thead><tr class="text-xs text-gray-500"><th>CIDR</th><th>来源</th><th>备注</th><th class="text-right">操作</th></tr></thead><tbody>';
+    blockedCidrs.forEach(function(r) {
+        html += `<tr>
+            <td class="font-mono">${r.cidr}</td>
+            <td class="text-gray-500">${r.source || '—'}</td>
+            <td class="text-gray-500 max-w-40 truncate">${r.comment || '—'}</td>
+            <td class="text-right">
+                <button onclick="deleteCidr(${r.id})" class="btn btn-xs btn-ghost text-red-500">删除</button>
+            </td>
+        </tr>`;
+    });
+    html += '</tbody></table></div>';
+    $('#blockedCidrsTable').html(html);
+}
+
+function showCidrModal() {
+    document.getElementById('cidrForm').reset();
+    $('#cidrSource').val('manual');
+    document.getElementById('cidrModal').showModal();
+}
+
+function deleteCidr(id) {
+    if (!confirm('确认删除该封锁 CIDR？')) return;
+    $.ajax({
+        url: '/api/admin/firewall/blocked-cidrs/' + id,
+        method: 'DELETE',
+        success: function(res) {
+            if (res.code === 200) { toast('success', '已删除'); loadBlockedCidrs(); }
+            else toast('error', res.message || '删除失败');
+        },
+        error: function() { toast('error', '网络错误'); }
+    });
+}
+
+$('#cidrForm').on('submit', function(e) {
+    e.preventDefault();
+    const payload = {
+        cidr:    $('#cidrValue').val().trim(),
+        source:  $('#cidrSource').val().trim() || 'manual',
+        comment: $('#cidrComment').val().trim()
+    };
+    $.ajax({
+        url: '/api/admin/firewall/blocked-cidrs',
+        method: 'POST',
+        contentType: 'application/json',
+        data: JSON.stringify(payload),
+        success: function(res) {
+            if (res.code === 200) {
+                toast('success', '已添加');
+                document.getElementById('cidrModal').close();
+                loadBlockedCidrs();
+            } else {
+                toast('error', res.message || '添加失败');
+            }
+        },
+        error: function() { toast('error', '网络错误'); }
+    });
+});
+
+// ───────────────────── ④ 出站域名路由 ─────────────────────────────
+let domainRoutes = [];
+
+function loadDomainRoutes() {
+    $.get('/api/admin/firewall/domain-routes', function(res) {
+        if (res.code !== 200) return;
+        domainRoutes = res.data || [];
+        $('#domainRoutesCount').text(domainRoutes.length);
+        renderDomainRoutes();
+    });
+}
+
+function renderDomainRoutes() {
+    if (!domainRoutes.length) {
+        $('#domainRoutesTable').html('<div class="p-4 text-center text-gray-400 text-sm">暂无路由规则</div>');
+        return;
+    }
+    const actionLabel = { route: 'TPROXY路由', direct: '直连', block: '封锁' };
+    const actionColor = { route: 'text-blue-600', direct: 'text-green-600', block: 'text-red-600' };
+    let html = '<div class="overflow-x-auto"><table class="table table-xs w-full">';
+    html += '<thead><tr class="text-xs text-gray-500"><th>名称</th><th>优先级</th><th>域名</th><th>动作</th><th>IP 族</th><th>网卡</th><th>启用</th><th class="text-right">操作</th></tr></thead><tbody>';
+    domainRoutes.forEach(function(r) {
+        const domains = r.domains.length > 50 ? r.domains.substring(0, 50) + '…' : r.domains;
+        const ac = actionColor[r.action] || '';
+        html += `<tr>
+            <td class="font-medium">${r.name}</td>
+            <td class="text-center">${r.priority}</td>
+            <td class="font-mono text-xs text-gray-600 max-w-48 truncate" title="${r.domains}">${domains}</td>
+            <td class="${ac} font-medium">${actionLabel[r.action] || r.action}</td>
+            <td class="text-gray-500">${r.ip_family || '—'}</td>
+            <td class="text-gray-500 font-mono">${r.interface || '—'}</td>
+            <td>
+                <input type="checkbox" class="toggle toggle-xs toggle-primary" ${r.enabled ? 'checked' : ''}
+                    onchange="toggleDomainRoute(${r.id}, this.checked, this)">
+            </td>
+            <td class="text-right">
+                <button onclick="editDomainRoute(${r.id})" class="btn btn-xs btn-ghost">编辑</button>
+                <button onclick="deleteDomainRoute(${r.id})" class="btn btn-xs btn-ghost text-red-500">删除</button>
+            </td>
+        </tr>`;
+    });
+    html += '</tbody></table></div>';
+    $('#domainRoutesTable').html(html);
+}
+
+function showDomainRouteModal(id) {
+    document.getElementById('domainRouteForm').reset();
+    $('#drId').val('');
+    $('#drPriority').val(100);
+    $('#domainRouteModalTitle').text('新增出站域名路由');
+    if (id) {
+        const r = domainRoutes.find(x => x.id === id);
+        if (!r) return;
+        $('#domainRouteModalTitle').text('编辑出站域名路由');
+        $('#drId').val(r.id);
+        $('#drName').val(r.name);
+        $('#drPriority').val(r.priority);
+        $('#drDomains').val(r.domains);
+        $('#drAction').val(r.action);
+        $('#drIPFamily').val(r.ip_family);
+        $('#drInterface').val(r.interface);
+        $('#drEnabled').prop('checked', r.enabled);
+    }
+    document.getElementById('domainRouteModal').showModal();
+}
+
+function editDomainRoute(id) { showDomainRouteModal(id); }
+
+function toggleDomainRoute(id, enabled, el) {
+    $(el).addClass('toggle-loading');
+    $.ajax({
+        url: '/api/admin/firewall/domain-routes/' + id,
+        method: 'PUT',
+        contentType: 'application/json',
+        data: JSON.stringify({ enabled: enabled }),
+        success: function(res) {
+            $(el).removeClass('toggle-loading');
+            if (res.code === 200) {
+                toast('success', enabled ? '已启用' : '已禁用');
+                loadDomainRoutes();
+            } else {
+                $(el).prop('checked', !enabled);
+                toast('error', res.message || '操作失败');
+            }
+        },
+        error: function() {
+            $(el).removeClass('toggle-loading').prop('checked', !enabled);
+            toast('error', '网络错误');
+        }
+    });
+}
+
+function deleteDomainRoute(id) {
+    if (!confirm('确认删除该路由规则？')) return;
+    $.ajax({
+        url: '/api/admin/firewall/domain-routes/' + id,
+        method: 'DELETE',
+        success: function(res) {
+            if (res.code === 200) { toast('success', '已删除'); loadDomainRoutes(); }
+            else toast('error', res.message || '删除失败');
+        },
+        error: function() { toast('error', '网络错误'); }
+    });
+}
+
+$('#domainRouteForm').on('submit', function(e) {
+    e.preventDefault();
+    const id = $('#drId').val();
+    const payload = {
+        name:      $('#drName').val().trim(),
+        priority:  parseInt($('#drPriority').val()),
+        domains:   $('#drDomains').val().trim(),
+        action:    $('#drAction').val(),
+        ip_family: $('#drIPFamily').val(),
+        interface: $('#drInterface').val().trim(),
+        enabled:   $('#drEnabled').is(':checked')
+    };
+    const req = id
+        ? $.ajax({ url: '/api/admin/firewall/domain-routes/' + id, method: 'PUT',  contentType: 'application/json', data: JSON.stringify(payload) })
+        : $.ajax({ url: '/api/admin/firewall/domain-routes',       method: 'POST', contentType: 'application/json', data: JSON.stringify(payload) });
+    req.then(function(res) {
+        if (res.code === 200) {
+            toast('success', id ? '更新成功' : '创建成功');
+            document.getElementById('domainRouteModal').close();
+            loadDomainRoutes();
+        } else {
+            toast('error', res.message || '保存失败');
+        }
+    }).catch(function() { toast('error', '网络错误'); });
+});
+
+// ───────────────────── ⑤ CNIP 更新 ─────────────────────────────
+function updateChnRoutes() {
+    const v4url = $('#chnV4Url').val().trim();
+    const v6url = $('#chnV6Url').val().trim();
+    $('#chnroutesStatus').text('更新中…');
+    $.ajax({
+        url: '/api/admin/firewall/chnroutes/update',
+        method: 'POST',
+        contentType: 'application/json',
+        data: JSON.stringify({ v4_url: v4url || undefined, v6_url: v6url || undefined }),
+        success: function(res) {
+            if (res.code === 200) {
+                toast('success', 'CNIP 更新已在后台启动');
+                $('#chnroutesStatus').text('已触发');
+                // Reload current URLs to reflect any saved custom source
+                loadChnCurrentURLs();
+            } else {
+                toast('error', res.message || 'CNIP 更新失败');
+                $('#chnroutesStatus').text('');
+            }
+        },
+        error: function() {
+            toast('error', '网络错误');
+            $('#chnroutesStatus').text('');
+        }
+    });
+}
+
+function loadChnCurrentURLs() {
+    $.get('/api/admin/firewall/chnroutes/current-urls', function(res) {
+        if (res.code === 200 && res.data) {
+            var v4 = res.data.v4_url || '';
+            var v6 = res.data.v6_url || '';
+            $('#chnV4Current').text(v4).attr('title', v4);
+            $('#chnV6Current').text(v6).attr('title', v6);
+        }
+    });
+}
+</script>
+
+</body>
+</html>
+{{end}}
