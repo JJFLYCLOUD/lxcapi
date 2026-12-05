@@ -18,10 +18,16 @@ import (
 // ListenPort is the TPROXY listen port; must match firewall.TproxyPort.
 const ListenPort = 7892
 
+// sniffTimeout 是等待客户端首个数据包的时长。超时后仍继续转发，
+// 仅按默认路由处理（SMTP 等服务端先发 banner 的协议不会被断开）。
+const sniffTimeout = 300 * time.Millisecond
+
 // Server is the TPROXY transparent proxy server for egress traffic.
 type Server struct {
 	dialer   *Dialer
+	iface    string // 绑定的入口网卡（LXC bridge），空表示不限
 	listener net.Listener
+	localIPs map[string]struct{}
 	router   atomicRouter
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -46,22 +52,28 @@ func (a *atomicRouter) set(r *Router) {
 }
 
 // NewServer creates an egress Server. Call Start() to begin listening.
-func NewServer(router *Router) *Server {
-	s := &Server{dialer: NewDialer()}
+// iface 非空时监听 socket 会通过 SO_BINDTODEVICE 只接收该网卡的流量。
+func NewServer(router *Router, iface string) *Server {
+	s := &Server{dialer: NewDialer(), iface: iface}
 	s.router.set(router)
 	return s
 }
 
 // Start begins listening for TPROXY-redirected connections.
 func (s *Server) Start() error {
-	ln, err := tproxyListen(ListenPort)
+	ln, err := tproxyListen(ListenPort, s.iface)
 	if err != nil {
 		return err
 	}
 
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.listener = ln
-	logger.OK("防火墙出站代理已启动，监听 :%d (TPROXY)", ListenPort)
+	s.localIPs = collectLocalIPs()
+	if s.iface != "" {
+		logger.OK("防火墙出站代理已启动，监听 :%d (TPROXY, iface=%s)", ListenPort, s.iface)
+	} else {
+		logger.OK("防火墙出站代理已启动，监听 :%d (TPROXY)", ListenPort)
+	}
 
 	go s.acceptLoop()
 	return nil
@@ -95,15 +107,24 @@ func (s *Server) acceptLoop() {
 func (s *Server) handleConn(src net.Conn) {
 	defer src.Close()
 
-	// 读取首批数据（用于协议嗅探）
+	// 读取首批数据用于协议嗅探。不能用长超时决定连接生死：
+	// 服务端先发 banner 的协议（SMTP/FTP/数据库等）此时没有客户端数据，
+	// 超时后应继续正常转发，而不是断开。
 	buf := make([]byte, 4096)
-	src.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = src.SetReadDeadline(time.Now().Add(sniffTimeout))
 	n, err := src.Read(buf)
-	src.SetReadDeadline(time.Time{})
-	if err != nil || n == 0 {
-		return
+	_ = src.SetReadDeadline(time.Time{})
+	if n == 0 {
+		// 超时 → 服务端先说话，无域名可嗅探，继续按默认路由转发；
+		// 其它错误（EOF/连接重置等）→ 客户端已关闭，直接结束。
+		if err == nil || !isTimeout(err) {
+			return
+		}
 	}
-	payload := buf[:n]
+	var payload []byte
+	if n > 0 {
+		payload = buf[:n]
+	}
 
 	// TPROXY 保留原始目的地址：accepted 连接的 LocalAddr 即原始 dst
 	dstAddr := src.LocalAddr()
@@ -111,7 +132,18 @@ func (s *Server) handleConn(src net.Conn) {
 	if err != nil {
 		return
 	}
-	port, _ := strconv.Atoi(dstPortStr)
+	port, err := strconv.Atoi(dstPortStr)
+	if err != nil {
+		return
+	}
+
+	// 防止直接连接代理端口形成自递归：容器访问 bridge IP:7892 时
+	// LocalAddr 就是本机地址，如果继续 Dial 会连回自己。
+	if port == ListenPort {
+		if _, local := s.localIPs[dstHost]; local {
+			return
+		}
+	}
 
 	// 嗅探域名
 	sniff := Sniff(payload)
@@ -143,19 +175,43 @@ func (s *Server) handleConn(src net.Conn) {
 	defer dst.Close()
 
 	// 将已读的首批数据发出
-	if _, err := dst.Write(payload); err != nil {
-		return
+	if len(payload) > 0 {
+		if _, err := dst.Write(payload); err != nil {
+			return
+		}
 	}
 
 	// 双向复制
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(dst, src)
+		_, _ = io.Copy(dst, src)
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(src, dst)
+		_, _ = io.Copy(src, dst)
 		done <- struct{}{}
 	}()
 	<-done
+}
+
+// collectLocalIPs 收集本机所有接口地址，用于识别「直连代理端口」的自递归连接。
+func collectLocalIPs() map[string]struct{} {
+	set := make(map[string]struct{})
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return set
+	}
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok && ipnet.IP != nil {
+			set[ipnet.IP.String()] = struct{}{}
+		}
+	}
+	return set
+}
+
+func isTimeout(err error) bool {
+	if ne, ok := err.(net.Error); ok {
+		return ne.Timeout()
+	}
+	return false
 }

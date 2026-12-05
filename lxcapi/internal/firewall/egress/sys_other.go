@@ -9,7 +9,7 @@ import (
 )
 
 // tproxyListen is a stub on non-Linux platforms; TPROXY requires Linux.
-func tproxyListen(port int) (net.Listener, error) {
+func tproxyListen(port int, iface string) (net.Listener, error) {
 	return nil, fmt.Errorf("TPROXY 仅支持 Linux")
 }
 

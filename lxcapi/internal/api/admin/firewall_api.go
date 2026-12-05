@@ -1,8 +1,10 @@
 package admin
 
 import (
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"lxcapi/internal/db"
@@ -271,8 +273,15 @@ func CreateBlockedCIDR(c *gin.Context) {
 	if req.Source == "" {
 		req.Source = "manual"
 	}
+	cidr := strings.TrimSpace(req.CIDR)
+	if _, _, err := net.ParseCIDR(cidr); err != nil {
+		if ip := net.ParseIP(cidr); ip == nil {
+			response.Error(c, http.StatusBadRequest, "无效的 CIDR 或 IP 地址")
+			return
+		}
+	}
 	row := models.BlockedCIDR{
-		CIDR:    req.CIDR,
+		CIDR:    cidr,
 		Source:  req.Source,
 		Comment: req.Comment,
 	}

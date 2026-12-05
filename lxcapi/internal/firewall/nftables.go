@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"fmt"
+	"net"
 	"os/exec"
 	"strings"
 
@@ -80,9 +81,10 @@ func AddPortQueueRule(port int, protocol string) ([]string, error) {
 			return handles, fmt.Errorf("nft 添加 NFQUEUE 规则失败(port=%d %s): %v (%s)",
 				port, proto, err, strings.TrimSpace(string(out)))
 		}
-		// 查找刚添加规则的 handle
+		// 查找刚添加规则的 handle。dport 需要带尾随空格精确匹配，
+		// 否则移除 80 端口时会误匹配 8080。
 		hs := findHandles(filterTable, filterChain,
-			[]string{proto, fmt.Sprintf("dport %d", port), "queue"})
+			[]string{proto, fmt.Sprintf("dport %d ", port), "queue"})
 		handles = append(handles, hs...)
 		logger.Info("nft 添加 NFQUEUE 规则: %s dport %d → queue %d", proto, port, nfqueueNum)
 	}
@@ -92,9 +94,10 @@ func AddPortQueueRule(port int, protocol string) ([]string, error) {
 // RemovePortQueueRule 删除 lxcfilter forward chain 中指定端口的 NFQUEUE 规则。
 func RemovePortQueueRule(port int, protocol string) {
 	for _, proto := range expandProtocol(protocol) {
-		for {
+		// 限制轮次，避免 nft 删除持续失败时死循环。
+		for attempt := 0; attempt < 100; attempt++ {
 			handles := findHandles(filterTable, filterChain,
-				[]string{proto, fmt.Sprintf("dport %d", port)})
+				[]string{proto, fmt.Sprintf("dport %d ", port)})
 			if len(handles) == 0 {
 				break
 			}
@@ -110,9 +113,10 @@ func RemovePortQueueRule(port int, protocol string) {
 // bridgeIface 是 LXC bridge 网卡名称（如 incusbr0）。
 //
 // 规则顺序：
-//  1. 目标为本机地址放行（容器访问宿主机服务不走 TPROXY）
-//  2. 已由代理透明 socket 接管的连接：仅打 mark 后放行，避免重复走 TPROXY
-//  3. 其余出站 TCP：TPROXY 重定向到代理端口
+//  1. 丢弃容器直连代理端口的流量（防止自递归/绕过分流）
+//  2. 目标为本机地址放行（容器访问宿主机服务不走 TPROXY）
+//  3. 已由代理透明 socket 接管的连接：仅打 mark 后放行，避免重复走 TPROXY
+//  4. 其余出站 TCP：TPROXY 重定向到代理端口
 func AddTProxyEgressRule(bridgeIface string) error {
 	port := fmt.Sprintf("%d", TproxyPort)
 	mark := fmt.Sprintf("0x%x", tproxyMark)
@@ -120,12 +124,32 @@ func AddTProxyEgressRule(bridgeIface string) error {
 	// 先清空 prerouting 链，保证重复调用（服务重载/重启）不会叠加规则。
 	flushChain(filterTable, "prerouting")
 
+	// 任一步失败都清空半成品规则，避免留下「只 TPROXY 部分流量」的中间状态。
+	success := false
+	defer func() {
+		if !success {
+			flushChain(filterTable, "prerouting")
+		}
+	}()
+
+	// 容器直接访问宿主机代理端口（bridge IP:7892）会在用户态形成自递归，
+	// 在 prerouting 直接丢弃。远端目的 7892 的流量不受影响（daddr 非本机）。
+	guardArgs := []string{
+		"add", "rule", "inet", filterTable, "prerouting",
+		"iifname", bridgeIface, "fib", "daddr", "type", "local",
+		"tcp", "dport", port, "drop",
+	}
+	out, err := exec.Command("nft", guardArgs...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 添加代理端口防护规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
 	// 先放行目标为本机地址的流量（容器访问宿主机服务不走 TPROXY）
 	fibArgs := []string{
 		"add", "rule", "inet", filterTable, "prerouting",
 		"iifname", bridgeIface, "fib", "daddr", "type", "local", "accept",
 	}
-	out, err := exec.Command("nft", fibArgs...).CombinedOutput()
+	out, err = exec.Command("nft", fibArgs...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("nft 添加 TPROXY 放行规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -164,6 +188,7 @@ func AddTProxyEgressRule(bridgeIface string) error {
 		return fmt.Errorf("nft 添加 TPROXY TCP 规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
+	success = true
 	logger.OK("nft TPROXY 出站规则已添加 (iif=%s → :%d, TCP)", bridgeIface, TproxyPort)
 	return nil
 }
@@ -335,19 +360,57 @@ func InitBlockedSets() error {
 	return nil
 }
 
-// SyncBlockedCIDRs 用给定 CIDR 列表整体重建 blocked4/blocked6 集合内容。
-func SyncBlockedCIDRs(cidrs []string) error {
-	var v4, v6 []string
-	for _, c := range cidrs {
-		c = strings.TrimSpace(c)
-		if c == "" {
+// normalizeBlockEntry 校验并规范化封锁名单条目（CIDR 或单个 IP）。
+// 返回 nft 可接受的原始写法、地址族（"v4"/"v6"）以及是否有效。
+func normalizeBlockEntry(raw string) (entry, family string, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.HasPrefix(raw, "#") {
+		return "", "", false
+	}
+	ipStr := raw
+	if ip, _, err := net.ParseCIDR(raw); err == nil {
+		ipStr = ip.String()
+	} else if ip := net.ParseIP(raw); ip != nil {
+		ipStr = ip.String()
+	} else {
+		return "", "", false
+	}
+	if strings.Contains(ipStr, ":") {
+		return raw, "v6", true
+	}
+	return raw, "v4", true
+}
+
+// splitValidBlockEntries 过滤非法条目并按地址族拆分。
+func splitValidBlockEntries(items []string) (v4, v6 []string, invalid int) {
+	for _, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if strings.Contains(c, ":") {
-			v6 = append(v6, c)
-		} else {
-			v4 = append(v4, c)
+		entry, family, ok := normalizeBlockEntry(trimmed)
+		if !ok {
+			invalid++
+			continue
 		}
+		if family == "v6" {
+			v6 = append(v6, entry)
+		} else {
+			v4 = append(v4, entry)
+		}
+	}
+	return v4, v6, invalid
+}
+
+// SyncBlockedCIDRs 用给定 CIDR 列表整体重建 blocked4/blocked6 集合内容。
+// 会先过滤非法条目；若名单非空但没有任何有效条目，则保留现有规则不动。
+func SyncBlockedCIDRs(cidrs []string) error {
+	v4, v6, invalid := splitValidBlockEntries(cidrs)
+	if len(cidrs) > 0 && len(v4)+len(v6) == 0 {
+		return fmt.Errorf("封锁名单无有效 IP/CIDR（非法 %d 条），已保留原规则", invalid)
+	}
+	if invalid > 0 {
+		logger.Warn("防火墙: 忽略 %d 条非法封锁名单条目", invalid)
 	}
 
 	exec.Command("nft", "flush", "set", "inet", filterTable, blockedSet4).Run()

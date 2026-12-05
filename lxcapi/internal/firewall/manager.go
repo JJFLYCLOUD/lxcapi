@@ -50,6 +50,9 @@ type Manager struct {
 	processBlockMu      sync.RWMutex
 	processBlockedConts map[string]processBlockEntry // 容器名 → IP 对
 	processScanCancel   context.CancelFunc           // 进程检测循环取消函数
+
+	// cnipMu 串行化 CNIP 集合更新（启动缓存加载与手动更新可能并发）。
+	cnipMu sync.Mutex
 }
 
 var GlobalManager *Manager
@@ -106,8 +109,10 @@ func (m *Manager) startRuntime() error {
 	s := m.settings
 	m.mu.RUnlock()
 
+	m.mu.Lock()
 	m.bridgeIface = core.GlobalConfig.LXC.BridgeName()
 	m.enableEgress = s.EnableEgress
+	m.mu.Unlock()
 
 	// 1. Build nftables lxcfilter table (flush then recreate)
 	FlushNftFilterTable()
@@ -164,7 +169,9 @@ func (m *Manager) startRuntime() error {
 
 	// 7. Egress proxy (optional)
 	if s.EnableEgress {
-		m.startEgress()
+		if err := m.startEgress(); err != nil {
+			logger.Warn("防火墙出站分流启动失败: %v", err)
+		}
 	}
 
 	m.mu.Lock()
@@ -179,28 +186,42 @@ func (m *Manager) startRuntime() error {
 }
 
 // startEgress 启动出站域名分流（TPROXY + 代理服务器）。
-func (m *Manager) startEgress() {
+// 先成功监听代理端口，再安装 TPROXY 规则；任一步失败都会回滚，
+// 避免「流量被劫持到无人监听端口」导致容器出站全部中断。
+func (m *Manager) startEgress() error {
 	router := egress.NewRouter()
+	m.mu.Lock()
 	m.egressRouter = router
+	m.mu.Unlock()
 	if err := m.reloadEgressRoutes(); err != nil {
 		logger.Warn("防火墙出站路由加载失败: %v", err)
 	}
 
-	if err := SetupTProxyPolicyRoute(); err != nil {
-		logger.Warn("TPROXY 策略路由配置失败: %v", err)
+	m.mu.RLock()
+	bridgeIface := m.bridgeIface
+	m.mu.RUnlock()
+
+	proxy := egress.NewServer(router, bridgeIface)
+	if err := proxy.Start(); err != nil {
+		return fmt.Errorf("出站代理监听失败: %w", err)
 	}
-	if m.bridgeIface != "" {
-		if err := AddTProxyEgressRule(m.bridgeIface); err != nil {
-			logger.Warn("TPROXY nftables 规则添加失败: %v", err)
+
+	if err := SetupTProxyPolicyRoute(); err != nil {
+		proxy.Stop()
+		return fmt.Errorf("TPROXY 策略路由配置失败: %w", err)
+	}
+	if bridgeIface != "" {
+		if err := AddTProxyEgressRule(bridgeIface); err != nil {
+			CleanupTProxyPolicyRoute()
+			proxy.Stop()
+			return fmt.Errorf("TPROXY nftables 规则添加失败: %w", err)
 		}
 	}
 
-	proxy := egress.NewServer(router)
-	if err := proxy.Start(); err != nil {
-		logger.Warn("防火墙出站代理启动失败: %v", err)
-	} else {
-		m.egressProxy = proxy
-	}
+	m.mu.Lock()
+	m.egressProxy = proxy
+	m.mu.Unlock()
+	return nil
 }
 
 // stopRuntime 停止全部防火墙子系统并清理 nftables 规则。
@@ -427,8 +448,11 @@ func (m *Manager) reloadEgressRoutes() error {
 		})
 	}
 
-	if m.egressRouter != nil {
-		m.egressRouter.SetRoutes(routes)
+	m.mu.RLock()
+	router := m.egressRouter
+	m.mu.RUnlock()
+	if router != nil {
+		router.SetRoutes(routes)
 	}
 	logger.Info("防火墙: 已加载 %d 条出站域名路由", len(routes))
 	return nil
@@ -514,31 +538,41 @@ func AddBlockedPort(port int, timeout time.Duration) error {
 
 // SyncCNIPSet 用给定 CIDR 列表整体重建 cnip4/cnip6 集合。
 // 数据来自 chnroutes2 (https://github.com/misakaio/chnroutes2)。
+// 非法条目会被忽略；某一地址族没有有效数据时不会清空该族现有集合。
 func SyncCNIPSet(cidrs []string) error {
-	var v4, v6 []string
-	for _, c := range cidrs {
-		c = strings.TrimSpace(c)
-		if c == "" || strings.HasPrefix(c, "#") {
-			continue
-		}
-		if strings.Contains(c, ":") {
-			v6 = append(v6, c)
-		} else {
-			v4 = append(v4, c)
+	v4, v6, invalid := splitValidBlockEntries(cidrs)
+	if invalid > 0 {
+		logger.Warn("防火墙: 忽略 %d 条非法 CNIP 条目", invalid)
+	}
+	if len(v4) == 0 && len(v6) == 0 {
+		return fmt.Errorf("CNIP 数据为空或全部非法，跳过更新")
+	}
+	if len(v4) > 0 {
+		if err := syncCNIPFamily(cnipSet4, v4); err != nil {
+			return err
 		}
 	}
-
-	_ = exec.Command("nft", "flush", "set", "inet", filterTable, cnipSet4).Run()
-	_ = exec.Command("nft", "flush", "set", "inet", filterTable, cnipSet6).Run()
-
-	// 分批写入（8000+ 条目，单条命令行长度受限）
-	if err := addSetElements(cnipSet4, v4); err != nil {
-		return err
-	}
-	if err := addSetElements(cnipSet6, v6); err != nil {
-		return err
+	if len(v6) > 0 {
+		if err := syncCNIPFamily(cnipSet6, v6); err != nil {
+			return err
+		}
 	}
 	logger.OK("防火墙: CNIP 集合同步完成 (IPv4: %d, IPv6: %d)", len(v4), len(v6))
+	return nil
+}
+
+// syncCNIPFamily 替换单个地址族的 CNIP 集合。先 flush 再批量写入；
+// 空列表直接返回错误，避免把已有集合清空。
+func syncCNIPFamily(setName string, items []string) error {
+	if len(items) == 0 {
+		return fmt.Errorf("CNIP 集合 %s 无有效条目，保留原数据", setName)
+	}
+	if out, err := exec.Command("nft", "flush", "set", "inet", filterTable, setName).CombinedOutput(); err != nil {
+		return fmt.Errorf("清空 CNIP 集合 %s 失败: %v (%s)", setName, err, strings.TrimSpace(string(out)))
+	}
+	if err := addSetElements(setName, items); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -690,7 +724,10 @@ func (m *Manager) UpdateCNIPSet(v4URL, v6URL string) error {
 	}
 
 	logger.Info("防火墙: 正在从 chnroutes2 更新 CNIP 集合...")
-	var allCIDRs []string
+	m.cnipMu.Lock()
+	defer m.cnipMu.Unlock()
+
+	var v4, v6 []string
 
 	v4Data, err := downloadFile(v4URL)
 	if err != nil {
@@ -698,11 +735,13 @@ func (m *Manager) UpdateCNIPSet(v4URL, v6URL string) error {
 	} else {
 		_ = os.MkdirAll("data", 0750)
 		_ = os.WriteFile(chnCachePathV4, v4Data, 0640)
-		for _, line := range strings.Split(string(v4Data), "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" && !strings.HasPrefix(line, "#") {
-				allCIDRs = append(allCIDRs, line)
-			}
+		entries := parseCIDRLines(v4Data)
+		// 允许源文件混有 IPv6 行，按地址族自动归类。
+		ev4, ev6, invalid := splitValidBlockEntries(entries)
+		v4 = append(v4, ev4...)
+		v6 = append(v6, ev6...)
+		if invalid > 0 {
+			logger.Warn("防火墙: chnroutes2 IPv4 源忽略 %d 条非法条目", invalid)
 		}
 	}
 
@@ -711,40 +750,77 @@ func (m *Manager) UpdateCNIPSet(v4URL, v6URL string) error {
 		logger.Warn("防火墙: 下载 chnroutes2 IPv6 失败: %v", err)
 	} else {
 		_ = os.WriteFile(chnCachePathV6, v6Data, 0640)
-		for _, line := range strings.Split(string(v6Data), "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" && !strings.HasPrefix(line, "#") {
-				allCIDRs = append(allCIDRs, line)
-			}
+		entries := parseCIDRLines(v6Data)
+		ev4, ev6, invalid := splitValidBlockEntries(entries)
+		v4 = append(v4, ev4...)
+		v6 = append(v6, ev6...)
+		if invalid > 0 {
+			logger.Warn("防火墙: chnroutes2 IPv6 源忽略 %d 条非法条目", invalid)
 		}
 	}
 
-	if len(allCIDRs) == 0 {
+	if len(v4) == 0 && len(v6) == 0 {
 		return fmt.Errorf("CNIP 数据为空，跳过更新")
 	}
-	return SyncCNIPSet(allCIDRs)
+	if len(v4) == 0 {
+		logger.Warn("防火墙: 本次没有有效的 IPv4 CNIP 数据，保留原集合")
+	}
+	if len(v6) == 0 {
+		logger.Warn("防火墙: 本次没有有效的 IPv6 CNIP 数据，保留原集合")
+	}
+	all := make([]string, 0, len(v4)+len(v6))
+	all = append(all, v4...)
+	all = append(all, v6...)
+	return SyncCNIPSet(all)
+}
+
+// parseCIDRLines 按行拆分名单数据，去掉空行与注释行。
+func parseCIDRLines(data []byte) []string {
+	var out []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 // syncCNIPFromCache loads CNIP data from local cache files (no network call).
+// 各地址族独立替换；任一文件缺失/为空不影响另一族。
 func (m *Manager) syncCNIPFromCache() error {
-	var allCIDRs []string
-	v4Data, err4 := os.ReadFile(chnCachePathV4)
-	v6Data, err6 := os.ReadFile(chnCachePathV6)
-	if err4 != nil && err6 != nil {
+	m.cnipMu.Lock()
+	defer m.cnipMu.Unlock()
+
+	var v4, v6 []string
+	readOK := false
+	if data, err := os.ReadFile(chnCachePathV4); err == nil {
+		readOK = true
+		ev4, ev6, _ := splitValidBlockEntries(parseCIDRLines(data))
+		v4 = append(v4, ev4...)
+		v6 = append(v6, ev6...)
+	}
+	if data, err := os.ReadFile(chnCachePathV6); err == nil {
+		readOK = true
+		ev4, ev6, _ := splitValidBlockEntries(parseCIDRLines(data))
+		v4 = append(v4, ev4...)
+		v6 = append(v6, ev6...)
+	}
+	if !readOK {
 		return fmt.Errorf("无 chnroutes2 缓存文件")
 	}
-	for _, data := range [][]byte{v4Data, v6Data} {
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" && !strings.HasPrefix(line, "#") {
-				allCIDRs = append(allCIDRs, line)
-			}
-		}
-	}
-	if len(allCIDRs) == 0 {
+	if len(v4) == 0 && len(v6) == 0 {
 		return fmt.Errorf("缓存文件内容为空")
 	}
-	return SyncCNIPSet(allCIDRs)
+	all := make([]string, 0, len(v4)+len(v6))
+	all = append(all, v4...)
+	all = append(all, v6...)
+	if err := SyncCNIPSet(all); err != nil {
+		return err
+	}
+	logger.OK("防火墙: 已从缓存加载 CNIP 集合 (IPv4: %d, IPv6: %d)", len(v4), len(v6))
+	return nil
 }
 
 const chnURLsPath = "data/chnroutes_urls.json"
