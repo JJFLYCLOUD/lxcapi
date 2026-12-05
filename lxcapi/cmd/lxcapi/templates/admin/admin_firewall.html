@@ -42,180 +42,171 @@
                 </div>
             </div>
 
-            <!-- ① 状态概览 -->
-            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
-                <div class="flex items-center justify-between mb-3">
-                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
-                        <span class="iconify text-blue-500" data-icon="mdi:information-outline" data-width="18"></span>
-                        防火墙状态
-                    </h2>
+            <!-- 两栏布局：左=入站检测设置，右=CNIP/封锁端口/封锁CIDR -->
+            <div class="flex flex-col lg:flex-row gap-6 items-start">
+
+                <!-- ══ 左栏：入站检测设置 ══ -->
+                <div class="w-full lg:w-96 flex-shrink-0">
+                    <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                        <div class="flex items-center justify-between mb-3">
+                            <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                                <span class="iconify text-orange-500" data-icon="mdi:shield-search" data-width="18"></span>
+                                入站检测设置
+                            </h2>
+                        </div>
+                        <div class="space-y-3">
+                            <!-- 防火墙总开关 -->
+                            <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+                                <div>
+                                    <div class="text-xs font-medium text-gray-700">防火墙总开关</div>
+                                    <div class="text-xs text-gray-400">开启后初始化 nftables/NFQUEUE 运行时，关闭后清理所有规则</div>
+                                </div>
+                                <input type="checkbox" id="toggleEnable" class="toggle toggle-sm toggle-success"
+                                    onchange="saveSetting('enable', this.checked, this)">
+                            </div>
+                            <!-- Bridge 网卡名 -->
+                            <div class="border-b border-gray-100 pb-3">
+                                <div class="flex items-center justify-between">
+                                    <div>
+                                        <div class="text-xs font-medium text-gray-700">Bridge 网卡名</div>
+                                        <div class="text-xs text-gray-400">TPROXY 出站规则绑定的 LXC bridge（如 incusbr0）</div>
+                                    </div>
+                                    <input type="text" id="inputBridgeIface" placeholder="incusbr0"
+                                        class="input input-bordered input-xs w-28 text-center">
+                                </div>
+                            </div>
+                            <!-- 出站域名分流 -->
+                            <div class="flex items-center justify-between border-b border-gray-100 pb-3">
+                                <div>
+                                    <div class="text-xs font-medium text-gray-700">出站域名分流（TPROXY）</div>
+                                    <div class="text-xs text-gray-400">按域名路由表对容器出站流量透明分流</div>
+                                </div>
+                                <input type="checkbox" id="toggleEgress" class="toggle toggle-sm toggle-secondary"
+                                    onchange="saveSetting('enable_egress', this.checked, this)">
+                            </div>
+                            <!-- FET v4 -->
+                            <div class="flex items-center justify-between">
+                                <div>
+                                    <div class="text-xs font-medium text-gray-700">FET 检测（IPv4 映射端口）</div>
+                                    <div class="text-xs text-gray-400">检测到全加密代理流量后封锁来源中国 IP N 分钟</div>
+                                </div>
+                                <input type="checkbox" id="toggleFETV4" class="toggle toggle-sm toggle-primary"
+                                    onchange="saveSetting('enable_fet_v4', this.checked, this)">
+                            </div>
+                            <!-- FET v6 -->
+                            <div class="flex items-center justify-between">
+                                <div>
+                                    <div class="text-xs font-medium text-gray-700">FET 检测（IPv6 映射端口）</div>
+                                    <div class="text-xs text-gray-400">检测到全加密代理流量后封锁来源中国 IP N 分钟</div>
+                                </div>
+                                <input type="checkbox" id="toggleFETV6" class="toggle toggle-sm toggle-primary"
+                                    onchange="saveSetting('enable_fet_v6', this.checked, this)">
+                            </div>
+                            <!-- FET 封锁时长 -->
+                            <div class="border-t border-gray-100 pt-3">
+                                <div class="flex items-center justify-between">
+                                    <div>
+                                        <div class="text-xs font-medium text-gray-700">FET 封锁时长（分钟）</div>
+                                        <div class="text-xs text-gray-400">FET 命中后封锁中国 IP 访问该端口的持续时间</div>
+                                    </div>
+                                    <input type="number" id="inputBlockMinutes" min="1" max="1440"
+                                        class="input input-bordered input-xs w-20 text-center">
+                                </div>
+                            </div>
+                            <!-- 代理屏蔽 -->
+                            <div class="flex items-center justify-between">
+                                <div>
+                                    <div class="text-xs font-medium text-gray-700">屏蔽代理协议（全部映射端口）</div>
+                                    <div class="text-xs text-gray-400">直接丢弃 SOCKS/HTTP CONNECT 代理明文握手包</div>
+                                </div>
+                                <input type="checkbox" id="toggleProxyBlock" class="toggle toggle-sm toggle-warning"
+                                    onchange="saveSetting('enable_proxy_block', this.checked, this)">
+                            </div>
+                            <!-- 保存按钮（Bridge 网卡名 + FET 封锁时长） -->
+                            <div class="border-t border-gray-100 pt-3 flex justify-end">
+                                <button onclick="saveTextSettings()" class="btn btn-sm btn-primary">
+                                    <span class="iconify" data-icon="mdi:content-save" data-width="14"></span>
+                                    保存
+                                </button>
+                            </div>
+                        </div>
+                    </div>
                 </div>
-                <div class="grid grid-cols-2 md:grid-cols-4 gap-3" id="statusCards">
-                    <div class="bg-gray-50 rounded-lg p-3 text-center">
-                        <div class="text-xs text-gray-500 mb-1">总开关</div>
-                        <div id="stat-enabled" class="text-sm font-semibold text-gray-400">检测中…</div>
+
+                <!-- ══ 右栏：CNIP + 封锁端口 + 封锁 CIDR ══ -->
+                <div class="flex-1 min-w-0 space-y-4">
+
+                    <!-- CNIP 数据源 -->
+                    <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                        <div class="flex items-center justify-between mb-2">
+                            <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                                <span class="iconify text-purple-500" data-icon="mdi:earth" data-width="18"></span>
+                                CNIP 数据源（chnroutes2）
+                            </h2>
+                        </div>
+                        <div class="text-xs text-gray-500 mb-3">中国 IP 名单，用于 FET 命中后的端口封锁（nftables cnip4/cnip6 集合）。可自定义更新源，留空使用默认。</div>
+                        <div class="space-y-3">
+                            <!-- IPv4 -->
+                            <div class="bg-gray-50 rounded-lg p-3">
+                                <div class="text-xs font-medium text-gray-700 mb-1">IPv4 源 URL</div>
+                                <div class="text-xs text-gray-400 break-all mb-1.5" id="chnV4Current">—</div>
+                                <input type="text" id="chnV4Url" placeholder="留空使用默认"
+                                    class="input input-bordered input-xs w-full">
+                            </div>
+                            <!-- IPv6 -->
+                            <div class="bg-gray-50 rounded-lg p-3">
+                                <div class="text-xs font-medium text-gray-700 mb-1">IPv6 源 URL</div>
+                                <div class="text-xs text-gray-400 break-all mb-1.5" id="chnV6Current">—</div>
+                                <input type="text" id="chnV6Url" placeholder="留空使用默认"
+                                    class="input input-bordered input-xs w-full">
+                            </div>
+                        </div>
+                        <div class="mt-3 flex items-center gap-2">
+                            <button onclick="updateChnRoutes()" class="btn btn-xs btn-secondary">立即更新</button>
+                            <span id="chnroutesStatus" class="text-xs text-gray-400"></span>
+                        </div>
                     </div>
-                    <div class="bg-gray-50 rounded-lg p-3 text-center">
-                        <div class="text-xs text-gray-500 mb-1">检测状态</div>
-                        <div id="stat-port-rules" class="text-sm font-semibold text-gray-400">—</div>
+
+                    <!-- 当前临时封锁端口 -->
+                    <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                        <div class="flex items-center justify-between mb-3">
+                            <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                                <span class="iconify text-red-500" data-icon="mdi:lock-clock" data-width="18"></span>
+                                当前临时封锁端口
+                                <span class="badge badge-xs badge-ghost ml-1" id="blockedPortsCount">0</span>
+                            </h2>
+                            <button onclick="loadBlockedPorts()" class="btn btn-xs btn-ghost">
+                                <span class="iconify" data-icon="mdi:refresh" data-width="14"></span>
+                                刷新
+                            </button>
+                        </div>
+                        <div id="blockedPortsTable">
+                            <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
+                        </div>
                     </div>
-                    <div class="bg-gray-50 rounded-lg p-3 text-center">
-                        <div class="text-xs text-gray-500 mb-1">当前封锁端口</div>
-                        <div id="stat-blocked-ports" class="text-sm font-semibold text-gray-400">—</div>
+
+                    <!-- 永久封锁 CIDR -->
+                    <div class="section-card content-box rounded-lg border border-gray-200 p-4">
+                        <div class="flex items-center justify-between mb-3">
+                            <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                                <span class="iconify text-red-600" data-icon="mdi:ip-network-outline" data-width="18"></span>
+                                永久封锁 CIDR
+                                <span class="badge badge-xs badge-ghost ml-1" id="blockedCidrsCount">0</span>
+                            </h2>
+                            <button onclick="showCidrModal()" class="btn btn-xs btn-primary">
+                                <span class="iconify" data-icon="mdi:plus" data-width="14"></span>
+                                新增 CIDR
+                            </button>
+                        </div>
+                        <div id="blockedCidrsTable">
+                            <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
+                        </div>
                     </div>
-                    <div class="bg-gray-50 rounded-lg p-3 text-center">
-                        <div class="text-xs text-gray-500 mb-1">封锁 CIDR</div>
-                        <div id="stat-blocked-cidrs" class="text-sm font-semibold text-gray-400">—</div>
-                    </div>
+
                 </div>
             </div>
 
-            <!-- ② CNIP 数据更新 -->
-            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
-                <div class="flex items-center justify-between mb-3">
-                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
-                        <span class="iconify text-purple-500" data-icon="mdi:earth" data-width="18"></span>
-                        CNIP 数据源（chnroutes2）
-                    </h2>
-                </div>
-                <div class="text-xs text-gray-500 mb-3">中国 IP 名单，用于 FET 命中后的端口封锁（nftables cnip4/cnip6 集合）。可自定义更新源，留空使用默认。</div>
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div class="bg-gray-50 rounded-lg p-3">
-                        <div class="text-xs font-medium text-gray-700 mb-1">IPv4 源 URL</div>
-                        <div class="flex gap-2 items-center">
-                            <input type="text" id="chnV4Url" placeholder="留空使用默认" class="input input-bordered input-xs flex-1">
-                            <span id="chnV4Current" class="text-xs text-gray-400 max-w-32 truncate" title=""></span>
-                        </div>
-                    </div>
-                    <div class="bg-gray-50 rounded-lg p-3">
-                        <div class="text-xs font-medium text-gray-700 mb-1">IPv6 源 URL</div>
-                        <div class="flex gap-2 items-center">
-                            <input type="text" id="chnV6Url" placeholder="留空使用默认" class="input input-bordered input-xs flex-1">
-                            <span id="chnV6Current" class="text-xs text-gray-400 max-w-32 truncate" title=""></span>
-                        </div>
-                    </div>
-                </div>
-                <div class="mt-3 flex items-center gap-2">
-                    <button onclick="updateChnRoutes()" class="btn btn-xs btn-secondary">立即更新</button>
-                    <span id="chnroutesStatus" class="text-xs text-gray-400"></span>
-                </div>
-            </div>
-
-            <!-- ③ 检测设置 -->
-            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
-                <div class="flex items-center justify-between mb-3">
-                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
-                        <span class="iconify text-orange-500" data-icon="mdi:shield-search" data-width="18"></span>
-                        入站检测设置
-                        <span class="badge badge-xs badge-ghost ml-1" id="detectedPortsCount">—</span>
-                    </h2>
-                </div>
-                <div class="space-y-3">
-                    <!-- 总开关 -->
-                    <div class="flex items-center justify-between border-b border-gray-100 pb-3">
-                        <div>
-                            <div class="text-xs font-medium text-gray-700">防火墙总开关</div>
-                            <div class="text-xs text-gray-400">开启后初始化 nftables/NFQUEUE 运行时，关闭后清理所有规则</div>
-                        </div>
-                        <input type="checkbox" id="toggleEnable" class="toggle toggle-sm toggle-success"
-                            onchange="saveSetting('enable', this.checked, this)">
-                    </div>
-                    <!-- Bridge 接口 -->
-                    <div class="flex items-center justify-between border-b border-gray-100 pb-3">
-                        <div>
-                            <div class="text-xs font-medium text-gray-700">Bridge 网卡名</div>
-                            <div class="text-xs text-gray-400">TPROXY 出站规则绑定的 LXC bridge（如 incusbr0）</div>
-                        </div>
-                        <div class="flex items-center gap-1">
-                            <input type="text" id="inputBridgeIface" placeholder="incusbr0"
-                                class="input input-bordered input-xs w-28 text-center"
-                                onkeydown="if(event.key==='Enter')saveBridgeIface()" onblur="saveBridgeIface()">
-                        </div>
-                    </div>
-                    <!-- 出站分流 -->
-                    <div class="flex items-center justify-between border-b border-gray-100 pb-3">
-                        <div>
-                            <div class="text-xs font-medium text-gray-700">出站域名分流（TPROXY）</div>
-                            <div class="text-xs text-gray-400">按域名路由表对容器出站流量透明分流</div>
-                        </div>
-                        <input type="checkbox" id="toggleEgress" class="toggle toggle-sm toggle-secondary"
-                            onchange="saveSetting('enable_egress', this.checked, this)">
-                    </div>
-                    <div class="flex items-center justify-between">
-                        <div>
-                            <div class="text-xs font-medium text-gray-700">FET 检测（IPv4 映射端口）</div>
-                            <div class="text-xs text-gray-400">检测到全加密代理流量后封锁来源中国 IP N 分钟</div>
-                        </div>
-                        <input type="checkbox" id="toggleFETV4" class="toggle toggle-sm toggle-primary"
-                            onchange="saveSetting('enable_fet_v4', this.checked, this)">
-                    </div>
-                    <!-- FET v6 -->
-                    <div class="flex items-center justify-between">
-                        <div>
-                            <div class="text-xs font-medium text-gray-700">FET 检测（IPv6 映射端口）</div>
-                            <div class="text-xs text-gray-400">检测到全加密代理流量后封锁来源中国 IP N 分钟</div>
-                        </div>
-                        <input type="checkbox" id="toggleFETV6" class="toggle toggle-sm toggle-primary"
-                            onchange="saveSetting('enable_fet_v6', this.checked, this)">
-                    </div>
-                    <!-- 封锁时长 -->
-                    <div class="flex items-center justify-between">
-                        <div>
-                            <div class="text-xs font-medium text-gray-700">FET 封锁时长（分钟）</div>
-                            <div class="text-xs text-gray-400">FET 命中后封锁中国 IP 访问该端口的持续时间</div>
-                        </div>
-                        <input type="number" id="inputBlockMinutes" min="1" max="1440"
-                            class="input input-bordered input-xs w-20 text-center"
-                            onblur="saveBlockMinutes()" onkeydown="if(event.key==='Enter')saveBlockMinutes()">
-                    </div>
-                    <!-- 代理屏蔽 -->
-                    <div class="flex items-center justify-between">
-                        <div>
-                            <div class="text-xs font-medium text-gray-700">屏蔽代理协议（全部映射端口）</div>
-                            <div class="text-xs text-gray-400">直接丢弃 SOCKS/HTTP CONNECT 代理明文握手包</div>
-                        </div>
-                        <input type="checkbox" id="toggleProxyBlock" class="toggle toggle-sm toggle-warning"
-                            onchange="saveSetting('enable_proxy_block', this.checked, this)">
-                    </div>
-                </div>
-            </div>
-
-            <!-- ④ 当前封锁端口 -->
-            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
-                <div class="flex items-center justify-between mb-3">
-                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
-                        <span class="iconify text-red-500" data-icon="mdi:lock-clock" data-width="18"></span>
-                        当前临时封锁端口
-                        <span class="badge badge-xs badge-ghost ml-1" id="blockedPortsCount">0</span>
-                    </h2>
-                    <button onclick="loadBlockedPorts()" class="btn btn-xs btn-ghost">
-                        <span class="iconify" data-icon="mdi:refresh" data-width="14"></span>
-                        刷新
-                    </button>
-                </div>
-                <div id="blockedPortsTable">
-                    <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
-                </div>
-            </div>
-
-            <!-- ⑤ 封锁 CIDR -->
-            <div class="section-card content-box rounded-lg border border-gray-200 p-4">
-                <div class="flex items-center justify-between mb-3">
-                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
-                        <span class="iconify text-red-600" data-icon="mdi:ip-network-outline" data-width="18"></span>
-                        永久封锁 CIDR
-                        <span class="badge badge-xs badge-ghost ml-1" id="blockedCidrsCount">0</span>
-                    </h2>
-                    <button onclick="showCidrModal()" class="btn btn-xs btn-primary">
-                        <span class="iconify" data-icon="mdi:plus" data-width="14"></span>
-                        新增 CIDR
-                    </button>
-                </div>
-                <div id="blockedCidrsTable">
-                    <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
-                </div>
-            </div>
-
+            <!-- 出站域名路由（独占一行） -->
             <!-- ⑥ 出站域名路由 -->
             <div class="section-card content-box rounded-lg border border-gray-200 p-4">
                 <div class="flex items-center justify-between mb-3">
@@ -352,14 +343,8 @@ function loadFirewallSettings() {
         if (res.code !== 200) return;
         const s = res.data;
         // 总开关
-        const enabled = s.enable;
-        $('#stat-enabled')
-            .text(enabled ? '运行中' : '已禁用')
-            .removeClass('text-gray-400 text-green-600 text-red-500')
-            .addClass(enabled ? 'text-green-600' : 'text-red-500');
-        // 防火墙启用/禁用 toggle（若有）
         if ($('#toggleEnable').length) {
-            $('#toggleEnable').prop('checked', enabled);
+            $('#toggleEnable').prop('checked', s.enable);
         }
         // 基础配置
         if ($('#inputBridgeIface').length) {
@@ -373,12 +358,6 @@ function loadFirewallSettings() {
         $('#toggleFETV6').prop('checked', s.enable_fet_v6);
         $('#toggleProxyBlock').prop('checked', s.enable_proxy_block);
         $('#inputBlockMinutes').val(s.fet_block_minutes || 2);
-        // 检测状态统计
-        const anyOn = s.enable_fet_v4 || s.enable_fet_v6 || s.enable_proxy_block;
-        $('#detectedPortsCount').text(anyOn ? '已启用' : '已关闭');
-        $('#stat-port-rules').text(anyOn ? '已启用' : '已关闭')
-            .removeClass('text-gray-400 text-green-600')
-            .addClass(anyOn ? 'text-green-600' : 'text-gray-400');
     });
 }
 
@@ -408,32 +387,19 @@ function saveSetting(key, value, el) {
     });
 }
 
-function saveBlockMinutes() {
-    const val = parseInt($('#inputBlockMinutes').val());
-    if (isNaN(val) || val < 1) { toast('error', '请输入 ≥1 的整数分钟数'); return; }
+// 保存 Bridge 网卡名 + FET 封锁时长（统一保存按钮）
+function saveTextSettings() {
+    const bridge = $.trim($('#inputBridgeIface').val());
+    const minutes = parseInt($('#inputBlockMinutes').val());
+    if (!bridge) { toast('error', '网卡名不能为空'); return; }
+    if (isNaN(minutes) || minutes < 1) { toast('error', '请输入 ≥1 的整数分钟数'); return; }
     $.ajax({
         url: '/api/admin/firewall/settings',
         method: 'PUT',
         contentType: 'application/json',
-        data: JSON.stringify({ fet_block_minutes: val }),
+        data: JSON.stringify({ bridge_iface: bridge, fet_block_minutes: minutes }),
         success: function(res) {
-            if (res.code === 200) toast('success', '封锁时长已保存');
-            else toast('error', res.message || '保存失败');
-        },
-        error: function() { toast('error', '网络错误'); }
-    });
-}
-
-function saveBridgeIface() {
-    const val = $.trim($('#inputBridgeIface').val());
-    if (!val) { toast('error', '网卡名不能为空'); return; }
-    $.ajax({
-        url: '/api/admin/firewall/settings',
-        method: 'PUT',
-        contentType: 'application/json',
-        data: JSON.stringify({ bridge_iface: val }),
-        success: function(res) {
-            if (res.code === 200) toast('success', 'Bridge 网卡已保存');
+            if (res.code === 200) toast('success', '已保存');
             else toast('error', res.message || '保存失败');
         },
         error: function() { toast('error', '网络错误'); }
@@ -449,7 +415,6 @@ function loadBlockedPorts() {
         }
         const ports = res.data || [];
         $('#blockedPortsCount').text(ports.length);
-        $('#stat-blocked-ports').text(ports.length + ' 个').removeClass('text-gray-400').addClass(ports.length ? 'text-red-600' : 'text-green-600');
         if (!ports.length) {
             $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">当前无封锁端口</div>');
             return;
@@ -483,7 +448,6 @@ function loadBlockedCidrs() {
         if (res.code !== 200) return;
         blockedCidrs = res.data || [];
         $('#blockedCidrsCount').text(blockedCidrs.length);
-        $('#stat-blocked-cidrs').text(blockedCidrs.length + ' 条').removeClass('text-gray-400').addClass('text-gray-700');
         renderBlockedCidrs();
     });
 }
@@ -715,10 +679,10 @@ function updateChnRoutes() {
 function loadChnCurrentURLs() {
     $.get('/api/admin/firewall/chnroutes/current-urls', function(res) {
         if (res.code === 200 && res.data) {
-            var v4 = res.data.v4_url || '';
-            var v6 = res.data.v6_url || '';
-            $('#chnV4Current').text(v4).attr('title', v4);
-            $('#chnV6Current').text(v6).attr('title', v6);
+            var v4 = res.data.v4_url || '（默认）';
+            var v6 = res.data.v6_url || '（默认）';
+            $('#chnV4Current').text(v4);
+            $('#chnV6Current').text(v6);
         }
     });
 }
