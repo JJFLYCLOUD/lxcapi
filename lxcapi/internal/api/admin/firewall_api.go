@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -141,6 +142,15 @@ func CreateDomainRoute(c *gin.Context) {
 	if req.Priority != nil {
 		priority = *req.Priority
 	}
+	taken, err := domainRoutePriorityTaken(priority, 0)
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "检查优先级失败: "+err.Error())
+		return
+	}
+	if taken {
+		response.Error(c, http.StatusBadRequest, fmt.Sprintf("优先级 %d 已被其他规则使用，请选择未占用的优先级", priority))
+		return
+	}
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -215,6 +225,15 @@ func UpdateDomainRoute(c *gin.Context) {
 		dr.Interface = *req.Interface
 	}
 	if req.Priority != nil {
+		taken, qerr := domainRoutePriorityTaken(*req.Priority, dr.ID)
+		if qerr != nil {
+			response.Error(c, http.StatusInternalServerError, "检查优先级失败: "+qerr.Error())
+			return
+		}
+		if taken {
+			response.Error(c, http.StatusBadRequest, fmt.Sprintf("优先级 %d 已被其他规则使用，请选择未占用的优先级", *req.Priority))
+			return
+		}
 		dr.Priority = *req.Priority
 	}
 	if req.Enabled != nil {
@@ -378,4 +397,18 @@ func GetProcessBlocks(c *gin.Context) {
 		return
 	}
 	response.Success(c, fw.GetProcessBlockedContainers())
+}
+
+// domainRoutePriorityTaken 检查给定优先级是否已被其他域名路由占用。
+// excludeID > 0 时排除自身（更新场景）。
+func domainRoutePriorityTaken(priority int, excludeID uint) (bool, error) {
+	q := db.DB.Model(&models.DomainRoute{}).Where("priority = ?", priority)
+	if excludeID > 0 {
+		q = q.Where("id <> ?", excludeID)
+	}
+	var count int64
+	if err := q.Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }

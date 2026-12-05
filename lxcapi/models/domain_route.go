@@ -29,7 +29,7 @@ type DomainRoute struct {
 	//   prefer_ipv4  – 优先 IPv4，失败时回退 IPv6
 	//   prefer_ipv6  – 优先 IPv6，失败时回退 IPv4
 	Interface string    `gorm:"size:50" json:"interface"`             // 出站网卡，空=系统默认
-	Priority  int       `gorm:"not null;default:100" json:"priority"` // 数值越小优先级越高
+	Priority  int       `gorm:"not null;default:100" json:"priority"` // 数值越小优先级越高（唯一，由 API 校验）
 	Enabled   bool      `gorm:"not null;default:true" json:"enabled"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

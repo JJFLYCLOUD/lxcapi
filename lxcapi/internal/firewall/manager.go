@@ -53,6 +53,13 @@ type Manager struct {
 
 	// cnipMu 串行化 CNIP 集合更新（启动缓存加载与手动更新可能并发）。
 	cnipMu sync.Mutex
+
+	// rulesMu 串行化所有 nftables 变更（规则重建、集合同步、FET 暂停/恢复），
+	// 避免并发 flush/add 交错造成规则重复或丢失。
+	rulesMu sync.Mutex
+
+	// pausedCleanupCancel 用于停止 pausedPortCleanup 循环，避免反复启停泄漏 goroutine。
+	pausedCleanupCancel context.CancelFunc
 }
 
 var GlobalManager *Manager
@@ -111,12 +118,14 @@ func (m *Manager) startRuntime() error {
 
 	m.mu.Lock()
 	m.bridgeIface = core.GlobalConfig.LXC.BridgeName()
-	m.enableEgress = s.EnableEgress
+	m.enableEgress = false // startEgress 成功后再置 true
 	m.mu.Unlock()
 
 	// 1. Build nftables lxcfilter table (flush then recreate)
+	m.rulesMu.Lock()
 	FlushNftFilterTable()
 	if err := InitNftFilterTable(); err != nil {
+		m.rulesMu.Unlock()
 		return fmt.Errorf("防火墙 nftables 初始化失败: %w", err)
 	}
 	// Create blocked-CIDR sets (after table exists)
@@ -127,6 +136,7 @@ func (m *Manager) startRuntime() error {
 	if err := InitProcessBlockSets(); err != nil {
 		logger.Warn("防火墙: 进程封锁集合创建失败: %v", err)
 	}
+	m.rulesMu.Unlock()
 
 	// 2. 后台加载 CNIP 集合，避免几千条 nft 写入阻塞启动流程。
 	//    启动完成后集合会异步填充，规则引用空集合期间不命中任何流量。
@@ -165,7 +175,7 @@ func (m *Manager) startRuntime() error {
 	}
 
 	// 6. Start cleanup goroutine (restores paused ports after block window expires)
-	go m.pausedPortCleanup()
+	m.startPausedPortCleanup()
 
 	// 7. Egress proxy (optional)
 	if s.EnableEgress {
@@ -206,22 +216,43 @@ func (m *Manager) startEgress() error {
 		return fmt.Errorf("出站代理监听失败: %w", err)
 	}
 
-	if err := SetupTProxyPolicyRoute(); err != nil {
+	m.rulesMu.Lock()
+	err := SetupTProxyPolicyRoute()
+	if err == nil && bridgeIface != "" {
+		err = AddTProxyEgressRule(bridgeIface)
+	}
+	if err != nil {
+		CleanupTProxyPolicyRoute()
+		m.rulesMu.Unlock()
 		proxy.Stop()
-		return fmt.Errorf("TPROXY 策略路由配置失败: %w", err)
+		return err
 	}
-	if bridgeIface != "" {
-		if err := AddTProxyEgressRule(bridgeIface); err != nil {
-			CleanupTProxyPolicyRoute()
-			proxy.Stop()
-			return fmt.Errorf("TPROXY nftables 规则添加失败: %w", err)
-		}
-	}
+	m.rulesMu.Unlock()
 
 	m.mu.Lock()
 	m.egressProxy = proxy
+	m.enableEgress = true
 	m.mu.Unlock()
 	return nil
+}
+
+// stopEgress 停止出站代理并清理 TPROXY 规则（运行期关闭 enable_egress 时调用）。
+func (m *Manager) stopEgress() {
+	m.mu.Lock()
+	proxy := m.egressProxy
+	m.egressProxy = nil
+	m.egressRouter = nil
+	m.enableEgress = false
+	m.mu.Unlock()
+
+	if proxy != nil {
+		proxy.Stop()
+	}
+
+	m.rulesMu.Lock()
+	flushChain(filterTable, "prerouting")
+	CleanupTProxyPolicyRoute()
+	m.rulesMu.Unlock()
 }
 
 // stopRuntime 停止全部防火墙子系统并清理 nftables 规则。
@@ -232,15 +263,22 @@ func (m *Manager) stopRuntime() {
 	m.mu.Lock()
 	engine := m.ingressEngine
 	proxy := m.egressProxy
+	cancelCleanup := m.pausedCleanupCancel
 	m.ingressEngine = nil
 	m.egressProxy = nil
 	m.egressRouter = nil
+	m.pausedCleanupCancel = nil
+	m.enableEgress = false
 	m.running = false
 	// 清空运行期端口句柄与暂停记录
 	m.portHandles = make(map[int][]string)
 	m.portProtocol = make(map[int]string)
 	m.pausedPorts = make(map[int]time.Time)
 	m.mu.Unlock()
+
+	if cancelCleanup != nil {
+		cancelCleanup()
+	}
 
 	// 清空进程封锁内存状态
 	m.processBlockMu.Lock()
@@ -253,9 +291,12 @@ func (m *Manager) stopRuntime() {
 	if proxy != nil {
 		proxy.Stop()
 	}
+
+	m.rulesMu.Lock()
 	CleanupTProxyPolicyRoute()
 	FlushProcessBlockSets()
 	FlushNftFilterTable()
+	m.rulesMu.Unlock()
 	logger.OK("防火墙运行时已停止")
 }
 
@@ -299,6 +340,9 @@ func (m *Manager) ReloadAll() {
 // 任一开关开启时端口挂 NFQUEUE 送检；全部关闭时不挂规则。
 // 端口映射增删后应调用此方法。
 func (m *Manager) SyncPortsFromMappings() error {
+	m.rulesMu.Lock()
+	defer m.rulesMu.Unlock()
+
 	var mappingsV4 []models.PortMappingV4
 	var mappingsV6 []models.PortMappingV6
 	if err := db.DB.Find(&mappingsV4).Error; err != nil {
@@ -389,6 +433,7 @@ func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	}
 	wasRunning := m.runningNow()
 	m.mu.Lock()
+	prevEgress := m.enableEgress
 	m.settings = s
 	m.mu.Unlock()
 
@@ -401,7 +446,16 @@ func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 		m.stopRuntime()
 		return nil
 	case s.Enable && wasRunning:
-		// 运行时已在线：热更新端口/flag
+		// 运行时已在线：热切换出站代理，并更新端口/flag
+		if s.EnableEgress != prevEgress {
+			if s.EnableEgress {
+				if err := m.startEgress(); err != nil {
+					logger.Warn("防火墙: 热启动出站分流失败: %v", err)
+				}
+			} else {
+				m.stopEgress()
+			}
+		}
 		return m.SyncPortsFromMappings()
 	default:
 		// 未启用且未运行：仅写库，不做运行时操作
@@ -429,7 +483,7 @@ func (m *Manager) fetBlockWindow() time.Duration {
 
 func (m *Manager) reloadEgressRoutes() error {
 	var dbRoutes []models.DomainRoute
-	if err := db.DB.Where("enabled = ?", true).Order("priority asc").Find(&dbRoutes).Error; err != nil {
+	if err := db.DB.Where("enabled = ?", true).Order("priority asc, id asc").Find(&dbRoutes).Error; err != nil {
 		return err
 	}
 
@@ -567,6 +621,11 @@ func syncCNIPFamily(setName string, items []string) error {
 	if len(items) == 0 {
 		return fmt.Errorf("CNIP 集合 %s 无有效条目，保留原数据", setName)
 	}
+	m := GlobalManager
+	if m != nil {
+		m.rulesMu.Lock()
+		defer m.rulesMu.Unlock()
+	}
 	if out, err := exec.Command("nft", "flush", "set", "inet", filterTable, setName).CombinedOutput(); err != nil {
 		return fmt.Errorf("清空 CNIP 集合 %s 失败: %v (%s)", setName, err, strings.TrimSpace(string(out)))
 	}
@@ -613,6 +672,8 @@ func (m *Manager) reloadBlockedCIDRs() error {
 	for _, r := range rows {
 		cidrs = append(cidrs, r.CIDR)
 	}
+	m.rulesMu.Lock()
+	defer m.rulesMu.Unlock()
 	return SyncBlockedCIDRs(cidrs)
 }
 
@@ -629,9 +690,12 @@ func (m *Manager) onFETHit(port int) {
 
 	blockWindow := m.fetBlockWindow()
 
+	m.rulesMu.Lock()
 	// Add to nftables blocked_ports (kernel drops @cnip4/@cnip6 traffic to this port)
 	if err := AddBlockedPort(port, blockWindow); err != nil {
-		logger.Warn("防火墙: blocked_ports 写入失败(port=%d): %v", port, err)
+		m.rulesMu.Unlock()
+		logger.Warn("防火墙: blocked_ports 写入失败(port=%d)，保持 NFQUEUE 检测: %v", port, err)
+		return
 	}
 
 	// Pause NFQUEUE rule for this port (no need to send CN traffic to userspace)
@@ -641,16 +705,33 @@ func (m *Manager) onFETHit(port int) {
 	m.mu.Lock()
 	m.pausedPorts[port] = time.Now().Add(blockWindow)
 	m.mu.Unlock()
+	m.rulesMu.Unlock()
 
 	logger.Info("防火墙: 端口 %d FET 命中，已封锁中国 IP 访问 %v", port, blockWindow)
 }
 
+// startPausedPortCleanup 启动端口封锁到期恢复循环（幂等）。
+func (m *Manager) startPausedPortCleanup() {
+	m.mu.Lock()
+	if m.pausedCleanupCancel != nil {
+		m.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.pausedCleanupCancel = cancel
+	m.mu.Unlock()
+
+	go m.pausedPortCleanup(ctx)
+}
+
 // pausedPortCleanup watches pausedPorts and re-enables NFQUEUE rules after expiry.
-func (m *Manager) pausedPortCleanup() {
+func (m *Manager) pausedPortCleanup(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-ticker.C:
 			now := time.Now()
 			m.mu.Lock()
@@ -672,7 +753,9 @@ func (m *Manager) pausedPortCleanup() {
 				if proto == "" {
 					proto = "tcp"
 				}
+				m.rulesMu.Lock()
 				handles, err := ResumePortQueue(port, proto)
+				m.rulesMu.Unlock()
 				if err != nil {
 					logger.Warn("防火墙: 端口 %d NFQUEUE 规则恢复失败: %v", port, err)
 				} else {

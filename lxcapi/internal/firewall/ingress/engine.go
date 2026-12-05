@@ -35,6 +35,9 @@ type Engine struct {
 
 	onBlockPort func(port int) // FET 命中时回调 Manager（端口级封锁）
 
+	// fetBlocking 防止同一端口在规则移除前被大量并发包重复触发回调。
+	fetBlocking map[int]bool
+
 	nf     *nfqueue.Nfqueue
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -43,7 +46,8 @@ type Engine struct {
 // NewEngine 创建入站检测引擎，不立即启动 NFQUEUE 监听。
 func NewEngine() *Engine {
 	return &Engine{
-		ports: make(map[int]bool),
+		ports:       make(map[int]bool),
+		fetBlocking: make(map[int]bool),
 	}
 }
 
@@ -182,7 +186,23 @@ func (e *Engine) classify(raw []byte) int {
 	// FET 检测（全加密流量，命中后端口级封锁中国 IP）
 	if enableFET && IsFET(payload) {
 		if onBlockPort != nil {
-			go onBlockPort(int(dstPort))
+			e.mu.Lock()
+			already := e.fetBlocking[int(dstPort)]
+			if !already {
+				e.fetBlocking[int(dstPort)] = true
+			}
+			e.mu.Unlock()
+			if !already {
+				port := int(dstPort)
+				go func() {
+					defer func() {
+						e.mu.Lock()
+						delete(e.fetBlocking, port)
+						e.mu.Unlock()
+					}()
+					onBlockPort(port)
+				}()
+			}
 		}
 		logger.Warn("防火墙: FET 命中 dport=%d，封锁端口（中国 IP）", dstPort)
 		return nfqueue.NfDrop

@@ -5,7 +5,9 @@
 package egress
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"strconv"
@@ -18,9 +20,17 @@ import (
 // ListenPort is the TPROXY listen port; must match firewall.TproxyPort.
 const ListenPort = 7892
 
-// sniffTimeout 是等待客户端首个数据包的时长。超时后仍继续转发，
-// 仅按默认路由处理（SMTP 等服务端先发 banner 的协议不会被断开）。
-const sniffTimeout = 300 * time.Millisecond
+const (
+	// sniffTimeout 是等待客户端首个数据包的时长。超时后仍继续转发，
+	// 仅按默认路由处理（SMTP 等服务端先发 banner 的协议不会被断开）。
+	sniffTimeout = 300 * time.Millisecond
+	// sniffExtraTimeout 用于首包不完整（TCP 分段/大 ClientHello）时继续读取。
+	sniffExtraTimeout = 120 * time.Millisecond
+	// sniffExtraWindow 限制为补全首包额外等待的总时长。
+	sniffExtraWindow = 400 * time.Millisecond
+	// maxSniffBytes 是协议嗅探的最大缓冲，覆盖后量子 TLS ClientHello。
+	maxSniffBytes = 20 * 1024
+)
 
 // Server is the TPROXY transparent proxy server for egress traffic.
 type Server struct {
@@ -110,20 +120,9 @@ func (s *Server) handleConn(src net.Conn) {
 	// 读取首批数据用于协议嗅探。不能用长超时决定连接生死：
 	// 服务端先发 banner 的协议（SMTP/FTP/数据库等）此时没有客户端数据，
 	// 超时后应继续正常转发，而不是断开。
-	buf := make([]byte, 4096)
-	_ = src.SetReadDeadline(time.Now().Add(sniffTimeout))
-	n, err := src.Read(buf)
-	_ = src.SetReadDeadline(time.Time{})
-	if n == 0 {
-		// 超时 → 服务端先说话，无域名可嗅探，继续按默认路由转发；
-		// 其它错误（EOF/连接重置等）→ 客户端已关闭，直接结束。
-		if err == nil || !isTimeout(err) {
-			return
-		}
-	}
-	var payload []byte
-	if n > 0 {
-		payload = buf[:n]
+	payload, ok := readInitialPayload(src)
+	if !ok {
+		return
 	}
 
 	// TPROXY 保留原始目的地址：accepted 连接的 LocalAddr 即原始 dst
@@ -192,6 +191,71 @@ func (s *Server) handleConn(src net.Conn) {
 		done <- struct{}{}
 	}()
 	<-done
+}
+
+// readInitialPayload 读取连接的首批数据；若首包看起来不完整（TCP 分段、
+// 大体积 TLS ClientHello、未结束的 HTTP 头），会在短时间窗口内继续读取补全。
+// 返回 ok=false 表示客户端在发送数据前已关闭/出错。
+func readInitialPayload(src net.Conn) ([]byte, bool) {
+	buf := make([]byte, maxSniffBytes)
+	_ = src.SetReadDeadline(time.Now().Add(sniffTimeout))
+	n, err := src.Read(buf)
+	_ = src.SetReadDeadline(time.Time{})
+	if n == 0 {
+		// 超时 → 服务端先说话，无域名可嗅探，继续按默认路由转发；
+		// 其它错误（EOF/连接重置等）→ 客户端已关闭，直接结束。
+		if err == nil || !isTimeout(err) {
+			return nil, false
+		}
+		return nil, true
+	}
+
+	payload := buf[:n]
+	if !needMoreSniff(payload) {
+		return payload, true
+	}
+
+	deadline := time.Now().Add(sniffExtraWindow)
+	for len(payload) < maxSniffBytes && needMoreSniff(payload) {
+		now := time.Now()
+		if !now.Before(deadline) {
+			break
+		}
+		readDeadline := now.Add(sniffExtraTimeout)
+		if readDeadline.After(deadline) {
+			readDeadline = deadline
+		}
+		_ = src.SetReadDeadline(readDeadline)
+		m, rerr := src.Read(buf[len(payload):])
+		_ = src.SetReadDeadline(time.Time{})
+		if m > 0 {
+			payload = payload[:len(payload)+m]
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	return payload, true
+}
+
+// needMoreSniff 判断当前数据是否不足以完成协议嗅探。
+func needMoreSniff(p []byte) bool {
+	if len(p) == 0 {
+		return false
+	}
+	// TLS: 读取到完整 record。ClientHello 较大时可能超过首包。
+	if p[0] == 0x16 {
+		if len(p) < 5 {
+			return true
+		}
+		need := 5 + int(binary.BigEndian.Uint16(p[3:5]))
+		return need > len(p) && need <= maxSniffBytes
+	}
+	// HTTP: 头部未结束（出现 \r\n 但还没有空行）时继续读取。
+	if isHTTPRequest(string(p)) || bytes.Contains(p, []byte("\r\n")) {
+		return !bytes.Contains(p, []byte("\r\n\r\n"))
+	}
+	return false
 }
 
 // collectLocalIPs 收集本机所有接口地址，用于识别「直连代理端口」的自递归连接。
