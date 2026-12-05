@@ -312,24 +312,20 @@ func (m *Manager) Stop() {
 	m.stopRuntime()
 }
 
-// ReloadAll re-reads all rules from the database and rebuilds nftables rules.
-func (m *Manager) ReloadAll() {
+// ReloadEgressRoutes 只重载出站域名路由（域名路由 CRUD 使用）。
+// 不触碰入站 NFQUEUE 规则，避免无意义的 forward 链重建和检测空窗。
+func (m *Manager) ReloadEgressRoutes() {
 	if !m.runningNow() {
 		return
-	}
-	if err := m.SyncPortsFromMappings(); err != nil {
-		logger.Warn("防火墙入站规则重载失败: %v", err)
-	}
-	if err := m.reloadBlockedCIDRs(); err != nil {
-		logger.Warn("防火墙封锁名单重载失败: %v", err)
 	}
 	m.mu.RLock()
 	egressOn := m.enableEgress
 	m.mu.RUnlock()
-	if egressOn {
-		if err := m.reloadEgressRoutes(); err != nil {
-			logger.Warn("防火墙出站路由重载失败: %v", err)
-		}
+	if !egressOn {
+		return
+	}
+	if err := m.reloadEgressRoutes(); err != nil {
+		logger.Warn("防火墙出站路由重载失败: %v", err)
 	}
 }
 

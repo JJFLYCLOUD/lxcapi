@@ -174,7 +174,7 @@ func CreateDomainRoute(c *gin.Context) {
 		return
 	}
 	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadAll()
+		fw.ReloadEgressRoutes()
 	}
 	response.Success(c, dr)
 }
@@ -244,7 +244,7 @@ func UpdateDomainRoute(c *gin.Context) {
 		return
 	}
 	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadAll()
+		fw.ReloadEgressRoutes()
 	}
 	response.Success(c, dr)
 }
@@ -261,7 +261,7 @@ func DeleteDomainRoute(c *gin.Context) {
 		return
 	}
 	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadAll()
+		fw.ReloadEgressRoutes()
 	}
 	response.Success(c, nil)
 }
