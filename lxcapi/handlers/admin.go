@@ -10,9 +10,23 @@ import (
 	"lxcapi/models"
 	"lxcapi/pkg/utils"
 	"net/http"
+	"net/url"
 )
 
 func AdminLogin(c *gin.Context) {
+	// 已登录（或携带有效管理员令牌）时不再展示登录页，直接进入 dashboard。
+	if tk := c.Query("token"); tk != "" {
+		if accessToken, err := service.ValidateAccessToken(tk); err == nil && accessToken.Type == "admin" {
+			c.Redirect(http.StatusFound, core.AdminBasePath()+"/dashboard?token="+url.QueryEscape(tk))
+			return
+		}
+	}
+	session := sessions.Default(c)
+	if loggedIn, ok := session.Get("admin_logged_in").(bool); ok && loggedIn {
+		c.Redirect(http.StatusFound, core.AdminBasePath()+"/dashboard")
+		return
+	}
+
 	c.HTML(http.StatusOK, "admin/admin_login.html", utils.MergeTemplateData(c, gin.H{}))
 }
 
@@ -134,4 +148,3 @@ func ConsolePage(c *gin.Context) {
 		"image":    image,
 	})
 }
-
