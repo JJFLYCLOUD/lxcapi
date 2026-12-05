@@ -20,7 +20,7 @@ func GetFirewallSettings(c *gin.Context) {
 		// manager 未初始化（极少发生），直接读库
 		var s models.FirewallSettings
 		if err := db.DB.First(&s).Error; err != nil {
-			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, BridgeIface: "incusbr0"}
+			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2}
 		}
 		response.Success(c, s)
 		return
@@ -32,7 +32,6 @@ func GetFirewallSettings(c *gin.Context) {
 func PutFirewallSettings(c *gin.Context) {
 	var req struct {
 		Enable           *bool   `json:"enable"`
-		BridgeIface      *string `json:"bridge_iface"`
 		EnableEgress     *bool   `json:"enable_egress"`
 		EnableFETV4      *bool   `json:"enable_fet_v4"`
 		EnableFETV6      *bool   `json:"enable_fet_v6"`
@@ -51,16 +50,13 @@ func PutFirewallSettings(c *gin.Context) {
 	} else {
 		// fallback：直接读库（manager 未初始化时）
 		if err := db.DB.First(&s).Error; err != nil {
-			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, BridgeIface: "incusbr0"}
+			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2}
 		}
 	}
 
 	s.ID = 1
 	if req.Enable != nil {
 		s.Enable = *req.Enable
-	}
-	if req.BridgeIface != nil {
-		s.BridgeIface = *req.BridgeIface
 	}
 	if req.EnableEgress != nil {
 		s.EnableEgress = *req.EnableEgress

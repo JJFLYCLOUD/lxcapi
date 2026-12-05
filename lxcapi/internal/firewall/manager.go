@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"lxcapi/internal/core"
 	"lxcapi/internal/db"
 	"lxcapi/internal/firewall/egress"
 	"lxcapi/internal/firewall/ingress"
@@ -68,13 +69,10 @@ func InitManager() error {
 	// 先加载（或创建默认）设置行
 	var s models.FirewallSettings
 	if err := db.DB.First(&s).Error; err != nil {
-		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, BridgeIface: "incusbr0"}
+		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2}
 		if err := db.DB.Create(&s).Error; err != nil {
 			return fmt.Errorf("防火墙设置初始化失败: %w", err)
 		}
-	}
-	if s.BridgeIface == "" {
-		s.BridgeIface = "incusbr0"
 	}
 
 	m := &Manager{
@@ -104,7 +102,7 @@ func (m *Manager) startRuntime() error {
 	s := m.settings
 	m.mu.RUnlock()
 
-	m.bridgeIface = s.BridgeIface
+	m.bridgeIface = core.GlobalConfig.LXC.BridgeName()
 	m.enableEgress = s.EnableEgress
 
 	// 1. Build nftables lxcfilter table (flush then recreate)
@@ -338,9 +336,6 @@ func (m *Manager) SyncPortsFromMappings() error {
 func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	if s.FETBlockMinutes <= 0 {
 		s.FETBlockMinutes = 2
-	}
-	if s.BridgeIface == "" {
-		s.BridgeIface = "incusbr0"
 	}
 	if err := db.DB.Save(&s).Error; err != nil {
 		return err

@@ -57,17 +57,6 @@
                             <input type="checkbox" id="toggleEnable" class="toggle toggle-sm toggle-success"
                                 onchange="saveSetting('enable', this.checked, this)">
                         </div>
-                        <!-- Bridge 网卡名 -->
-                        <div class="flex items-center justify-between">
-                            <div>
-                                <div class="text-sm font-medium text-gray-700">Bridge 网卡名</div>
-                                <div class="text-xs text-gray-400">TPROXY 出站规则绑定的 LXC bridge</div>
-                            </div>
-                            <div class="flex items-center gap-2">
-                                <input type="text" id="inputBridgeIface" placeholder="incusbr0"
-                                    class="input input-bordered input-xs w-28 text-center">
-                            </div>
-                        </div>
                         <!-- 出站域名分流 -->
                         <div class="flex items-center justify-between">
                             <div>
@@ -364,9 +353,6 @@ function loadFirewallSettings() {
             $('#toggleEnable').prop('checked', s.enable);
         }
         // 基础配置
-        if ($('#inputBridgeIface').length) {
-            $('#inputBridgeIface').val(s.bridge_iface || 'incusbr0');
-        }
         if ($('#toggleEgress').length) {
             $('#toggleEgress').prop('checked', s.enable_egress);
         }
@@ -404,17 +390,15 @@ function saveSetting(key, value, el) {
     });
 }
 
-// 保存 Bridge 网卡名 + FET 封锁时长（统一保存按钮）
+// 保存 FET 封锁时长（统一保存按钮）
 function saveTextSettings() {
-    const bridge = $.trim($('#inputBridgeIface').val());
     const minutes = parseInt($('#inputBlockMinutes').val());
-    if (!bridge) { toast('error', '网卡名不能为空'); return; }
     if (isNaN(minutes) || minutes < 1) { toast('error', '请输入 ≥1 的整数分钟数'); return; }
     $.ajax({
         url: '/api/admin/firewall/settings',
         method: 'PUT',
         contentType: 'application/json',
-        data: JSON.stringify({ bridge_iface: bridge, fet_block_minutes: minutes }),
+        data: JSON.stringify({ fet_block_minutes: minutes }),
         success: function(res) {
             if (res.code === 200) toast('success', '已保存');
             else toast('error', res.message || '保存失败');
