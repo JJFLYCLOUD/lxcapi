@@ -31,12 +31,14 @@ func GetFirewallSettings(c *gin.Context) {
 // PutFirewallSettings PUT /api/admin/firewall/settings
 func PutFirewallSettings(c *gin.Context) {
 	var req struct {
-		Enable           *bool   `json:"enable"`
-		EnableEgress     *bool   `json:"enable_egress"`
-		EnableFETV4      *bool   `json:"enable_fet_v4"`
-		EnableFETV6      *bool   `json:"enable_fet_v6"`
-		FETBlockMinutes  *int    `json:"fet_block_minutes"`
-		EnableProxyBlock *bool   `json:"enable_proxy_block"`
+		Enable              *bool   `json:"enable"`
+		EnableEgress        *bool   `json:"enable_egress"`
+		EnableFETV4         *bool   `json:"enable_fet_v4"`
+		EnableFETV6         *bool   `json:"enable_fet_v6"`
+		FETBlockMinutes     *int    `json:"fet_block_minutes"`
+		EnableProxyBlock    *bool   `json:"enable_proxy_block"`
+		EnableProcessBlock  *bool   `json:"enable_process_block"`
+		BlockProcessNames   *string `json:"block_process_names"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
@@ -72,6 +74,12 @@ func PutFirewallSettings(c *gin.Context) {
 	}
 	if req.EnableProxyBlock != nil {
 		s.EnableProxyBlock = *req.EnableProxyBlock
+	}
+	if req.EnableProcessBlock != nil {
+		s.EnableProcessBlock = *req.EnableProcessBlock
+	}
+	if req.BlockProcessNames != nil {
+		s.BlockProcessNames = *req.BlockProcessNames
 	}
 
 	if fw != nil {
@@ -336,4 +344,15 @@ func GetBlockedPorts(c *gin.Context) {
 		})
 	}
 	response.Success(c, entries)
+}
+
+// GetProcessBlocks GET /api/admin/firewall/process-blocks
+// 返回当前被进程检测封锁的容器列表（容器名 + IPv4 + IPv6）。
+func GetProcessBlocks(c *gin.Context) {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Success(c, []interface{}{})
+		return
+	}
+	response.Success(c, fw.GetProcessBlockedContainers())
 }

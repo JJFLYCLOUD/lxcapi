@@ -30,6 +30,17 @@ type Monitor struct {
 	proxyMu      sync.Mutex
 	cycleDesired map[string]struct{}
 	proxyMissing map[string]int
+
+	// 本周期 Running 容器的当前 IP（进程封锁用）：name → {v4, v6}
+	ipMu      sync.Mutex
+	cycleIPs  map[string]ipPair
+	lastIPs   map[string]ipPair
+}
+
+// ipPair 容器双栈 IP。
+type ipPair struct {
+	V4 string
+	V6 string
 }
 
 // proxyNDPStaleGrace 为一个代理NDP条目连续缺席多少个监控周期后才被清理，
@@ -71,6 +82,7 @@ func (m *Monitor) Start(ctx context.Context) {
 		rows := m.loadRows()
 
 		m.beginProxyCycle()
+		m.beginIPCycle()
 
 		for i := range rows {
 			select {
@@ -90,6 +102,9 @@ func (m *Monitor) Start(ctx context.Context) {
 
 		// 本周期结束后对账：补齐缺失的代理NDP条目，清理连续缺席的残留条目
 		m.reconcileProxyNDP()
+
+		// 进程检测封锁：扫描 /proc，对命中进程的容器封锁中国 IP 访问
+		m.scanAndApplyProcessBlock()
 
 		// 仅跨月时才重新查询并重置
 		m.maybeAutoResetTraffic()
@@ -137,6 +152,8 @@ func (m *Monitor) process(c *models.Container) {
 
 	switch state.Status {
 	case "Running":
+		// 记录本周期 Running 容器 IP（进程封锁用）
+		m.recordContainerIP(c.Name, state)
 		switch c.Status {
 		case "frozen":
 			m.stopFrozenContainer(c.Name)
@@ -437,6 +454,7 @@ type containerUsageSnapshot struct {
 	RxBytes   uint64
 	TxBytes   uint64
 	IPv6s     []string
+	IPv4      string // 第一个非 127.0.0.1 的 IPv4
 }
 
 // getContainerState 使用 gjson 单次扫描（GetManyBytes）提取 LXD state 响应字段，
@@ -468,14 +486,19 @@ func (m *Monitor) getContainerState(ctx context.Context, name string) (*containe
 	snap.RxBytes = res[3].Uint()
 	snap.TxBytes = res[4].Uint()
 
-	// 采集 eth0/eth1 网卡；addresses 存在才解析过滤 inet6
+	// 采集 eth0/eth1 网卡；addresses 存在才解析过滤 inet/inet6
 	for _, i := range []int{5, 6} {
 		if addrs := res[i]; addrs.Exists() {
 			addrs.ForEach(func(_, v gjson.Result) bool {
-				if v.Get("family").String() == "inet6" {
-					addr := v.Get("address").String()
+				family := v.Get("family").String()
+				addr := v.Get("address").String()
+				if family == "inet6" {
 					if addr != "" && !strings.HasPrefix(addr, "fe80:") {
 						snap.IPv6s = append(snap.IPv6s, addr)
+					}
+				} else if family == "inet" {
+					if addr != "" && addr != "127.0.0.1" && snap.IPv4 == "" {
+						snap.IPv4 = addr
 					}
 				}
 				return true

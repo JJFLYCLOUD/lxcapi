@@ -212,6 +212,10 @@ func findHandles(table, chain string, groups []string) []string {
 const (
 	blockedSet4 = "blocked4"
 	blockedSet6 = "blocked6"
+
+	// 进程检测封锁集合：命中进程的容器 IP（daddr 匹配，CNIP 源 drop）
+	pblockSet4 = "pblock4"
+	pblockSet6 = "pblock6"
 )
 
 // AddBlockedDropRules 添加"拒绝名单来源访问容器端口"规则（forward 链最前）。
@@ -226,7 +230,67 @@ func AddBlockedDropRules() {
 	}
 }
 
-// InitBlockedSets 创建 lxcfilter 中的 blocked4/blocked6 地址集合（interval 支持 CIDR）。
+// AddProcessBlockRules 在 forward 链添加"命中进程容器 IP 收到 CNIP 流量则 drop"规则。
+// SyncPortsFromMappings flush 链后需重新调用。
+func AddProcessBlockRules() {
+	cmds := [][]string{
+		{"insert", "rule", "inet", filterTable, filterChain,
+			"ip", "daddr", "@" + pblockSet4, "ip", "saddr", "@" + cnipSet4, "drop"},
+		{"insert", "rule", "inet", filterTable, filterChain,
+			"ip6", "daddr", "@" + pblockSet6, "ip6", "saddr", "@" + cnipSet6, "drop"},
+	}
+	for _, args := range cmds {
+		exec.Command("nft", args...).Run()
+	}
+}
+
+// InitProcessBlockSets 创建 pblock4/pblock6 地址集合。
+func InitProcessBlockSets() error {
+	cmds := [][]string{
+		{"add", "set", "inet", filterTable, pblockSet4,
+			"{", "type", "ipv4_addr", ";", "}"},
+		{"add", "set", "inet", filterTable, pblockSet6,
+			"{", "type", "ipv6_addr", ";", "}"},
+	}
+	for _, args := range cmds {
+		out, err := exec.Command("nft", args...).CombinedOutput()
+		if err != nil {
+			msg := strings.TrimSpace(string(out))
+			if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
+				return fmt.Errorf("nft %v 失败: %v (%s)", args, err, msg)
+			}
+		}
+	}
+	return nil
+}
+
+// AddProcessBlockedIP 把容器 IPv4/IPv6 加入进程封锁集合。空字符串跳过。
+func AddProcessBlockedIP(v4, v6 string) {
+	if v4 != "" {
+		exec.Command("nft", "add", "element", "inet", filterTable, pblockSet4, "{", v4, "}").Run()
+	}
+	if v6 != "" {
+		exec.Command("nft", "add", "element", "inet", filterTable, pblockSet6, "{", v6, "}").Run()
+	}
+}
+
+// RemoveProcessBlockedIP 把容器 IPv4/IPv6 从进程封锁集合移除。空字符串跳过。
+func RemoveProcessBlockedIP(v4, v6 string) {
+	if v4 != "" {
+		exec.Command("nft", "delete", "element", "inet", filterTable, pblockSet4, "{", v4, "}").Run()
+	}
+	if v6 != "" {
+		exec.Command("nft", "delete", "element", "inet", filterTable, pblockSet6, "{", v6, "}").Run()
+	}
+}
+
+// FlushProcessBlockSets 清空进程封锁集合（防火墙关闭时调用）。
+func FlushProcessBlockSets() {
+	exec.Command("nft", "flush", "set", "inet", filterTable, pblockSet4).Run()
+	exec.Command("nft", "flush", "set", "inet", filterTable, pblockSet6).Run()
+}
+
+
 func InitBlockedSets() error {
 	cmds := [][]string{
 		{"add", "set", "inet", filterTable, blockedSet4,

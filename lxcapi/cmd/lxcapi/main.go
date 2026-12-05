@@ -390,6 +390,7 @@ func main() {
 		adminAPI.POST("/firewall/chnroutes/update", admin.UpdateChnRoutes)
 		adminAPI.GET("/firewall/chnroutes/current-urls", admin.GetChnCurrentURLs)
 		adminAPI.GET("/firewall/blocked-ports", admin.GetBlockedPorts)
+		adminAPI.GET("/firewall/process-blocks", admin.GetProcessBlocks)
 	}
 
 	r.GET("/api/public/ip-pool-settings", admin.GetIPPoolSettingsPublic)

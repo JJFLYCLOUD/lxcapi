@@ -47,6 +47,10 @@ type Manager struct {
 
 	// ports currently in CN-block state: port → expiry time
 	pausedPorts map[int]time.Time
+
+	// 进程检测封锁：当前正在被封锁的容器 name → {v4, v6}
+	processBlockMu      sync.RWMutex
+	processBlockedConts map[string]processBlockEntry // 容器名 → IP 对
 }
 
 var GlobalManager *Manager
@@ -76,12 +80,13 @@ func InitManager() error {
 	}
 
 	m := &Manager{
-		chnV4URL:     chnV4URL,
-		chnV6URL:     chnV6URL,
-		settings:     s,
-		portHandles:  make(map[int][]string),
-		portProtocol: make(map[int]string),
-		pausedPorts:  make(map[int]time.Time),
+		chnV4URL:            chnV4URL,
+		chnV6URL:            chnV6URL,
+		settings:            s,
+		portHandles:         make(map[int][]string),
+		portProtocol:        make(map[int]string),
+		pausedPorts:         make(map[int]time.Time),
+		processBlockedConts: make(map[string]processBlockEntry),
 	}
 	GlobalManager = m
 
@@ -113,6 +118,10 @@ func (m *Manager) startRuntime() error {
 	// Create blocked-CIDR sets (after table exists)
 	if err := InitBlockedSets(); err != nil {
 		logger.Warn("防火墙: blocked-CIDR 集合创建失败: %v", err)
+	}
+	// Create process-block IP sets
+	if err := InitProcessBlockSets(); err != nil {
+		logger.Warn("防火墙: 进程封锁集合创建失败: %v", err)
 	}
 
 	// 2. Load chnroutes2 CNIP set into nftables (kernel-side CN IP list)
@@ -205,6 +214,11 @@ func (m *Manager) stopRuntime() {
 	m.pausedPorts = make(map[int]time.Time)
 	m.mu.Unlock()
 
+	// 清空进程封锁内存状态
+	m.processBlockMu.Lock()
+	m.processBlockedConts = make(map[string]processBlockEntry)
+	m.processBlockMu.Unlock()
+
 	if engine != nil {
 		engine.Stop()
 	}
@@ -212,6 +226,7 @@ func (m *Manager) stopRuntime() {
 		proxy.Stop()
 	}
 	CleanupTProxyPolicyRoute()
+	FlushProcessBlockSets()
 	FlushNftFilterTable()
 	logger.OK("防火墙运行时已停止")
 }
@@ -301,6 +316,7 @@ func (m *Manager) SyncPortsFromMappings() error {
 	// Re-insert priority rules at top (CN-block drop before NFQUEUE)
 	AddCNBlockRules()
 	AddBlockedDropRules()
+	AddProcessBlockRules()
 
 	m.mu.Lock()
 	m.portHandles = make(map[int][]string)
@@ -765,4 +781,78 @@ func (m *Manager) GetChnURLs() (v4URL, v6URL string) {
 		v6 = DefaultChnV6URL
 	}
 	return v4, v6
+}
+
+// --- 进程检测封锁 ---
+
+// processBlockEntry 记录被进程检测封锁的容器当前 IP（包内类型，monitor 通过 ApplyProcessBlock 传入导出类型）。
+type processBlockEntry struct {
+	V4 string
+	V6 string
+}
+
+// ProcessBlockContEntry 是 monitor 传给 ApplyProcessBlock 的容器 IP 对（导出类型）。
+type ProcessBlockContEntry struct {
+	V4 string
+	V6 string
+}
+
+// ProcessBlockEntry 是对外暴露的封锁容器信息。
+type ProcessBlockEntry struct {
+	ContainerName string `json:"container_name"`
+	V4            string `json:"v4"`
+	V6            string `json:"v6"`
+}
+
+// ApplyProcessBlock 由 monitor 每周期调用，传入「当前应被封锁的容器→IP」映射。
+// 与上次状态比对：新增的容器加入 pblock 集合，消失的容器从集合移除。
+func (m *Manager) ApplyProcessBlock(active map[string]ProcessBlockContEntry) {
+	if !m.runningNow() {
+		return
+	}
+
+	m.processBlockMu.Lock()
+	defer m.processBlockMu.Unlock()
+
+	// 移除不再命中的容器
+	for name, prev := range m.processBlockedConts {
+		if _, still := active[name]; !still {
+			RemoveProcessBlockedIP(prev.V4, prev.V6)
+			delete(m.processBlockedConts, name)
+			logger.Info("防火墙: 进程封锁解除 %s (v4=%s v6=%s)", name, prev.V4, prev.V6)
+		}
+	}
+
+	// 新增或 IP 变化的容器
+	for name, entry := range active {
+		prev, existed := m.processBlockedConts[name]
+		if existed && prev.V4 == entry.V4 && prev.V6 == entry.V6 {
+			continue // 未变化
+		}
+		if existed {
+			// IP 变了：先移除旧 IP
+			RemoveProcessBlockedIP(prev.V4, prev.V6)
+		}
+		AddProcessBlockedIP(entry.V4, entry.V6)
+		m.processBlockedConts[name] = processBlockEntry{V4: entry.V4, V6: entry.V6}
+		logger.Info("防火墙: 进程封锁生效 %s (v4=%s v6=%s)", name, entry.V4, entry.V6)
+	}
+}
+
+// ProcessBlockEnabled 返回进程检测开关当前状态及进程名列表。
+func (m *Manager) ProcessBlockEnabled() (bool, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.settings.EnableProcessBlock, m.settings.BlockProcessNames
+}
+
+// GetProcessBlockedContainers 返回当前被进程封锁的容器列表（供 API 展示）。
+func (m *Manager) GetProcessBlockedContainers() []ProcessBlockEntry {
+	m.processBlockMu.RLock()
+	defer m.processBlockMu.RUnlock()
+	out := make([]ProcessBlockEntry, 0, len(m.processBlockedConts))
+	for name, e := range m.processBlockedConts {
+		out = append(out, ProcessBlockEntry{ContainerName: name, V4: e.V4, V6: e.V6})
+	}
+	return out
 }

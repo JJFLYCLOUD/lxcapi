@@ -123,6 +123,24 @@
                             <input type="checkbox" id="toggleProxyBlock" class="toggle toggle-sm toggle-warning"
                                 onchange="saveSetting('enable_proxy_block', this.checked, this)">
                         </div>
+                        <!-- 进程检测封锁 -->
+                        <div class="flex items-center justify-between">
+                            <div>
+                                <div class="text-sm font-medium text-gray-700">进程检测封锁</div>
+                                <div class="text-xs text-gray-400">容器内发现目标进程则封锁其中国 IP 访问</div>
+                            </div>
+                            <input type="checkbox" id="toggleProcessBlock" class="toggle toggle-sm toggle-error"
+                                onchange="saveSetting('enable_process_block', this.checked, this); $('#processBlockNamesRow').toggleClass('hidden', !this.checked)">
+                        </div>
+                    </div>
+                    <!-- 进程名输入（整行，仅在进程检测开启时显示） -->
+                    <div id="processBlockNamesRow" class="mt-3 hidden">
+                        <div class="text-xs font-medium text-gray-600 mb-1">目标进程名（竖线分隔，包含匹配，不区分大小写）</div>
+                        <div class="flex gap-2">
+                            <input type="text" id="inputProcessNames" placeholder="xrayr|v2bx|v2node|soga|heka|board-node|arinode|oxrift"
+                                class="input input-bordered input-xs flex-1">
+                            <button onclick="saveProcessNames()" class="btn btn-xs btn-primary">保存</button>
+                        </div>
                     </div>
                 </div>
 
@@ -206,6 +224,24 @@
                     <div id="blockedCidrsTable">
                         <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
                     </div>
+                </div>
+            </div>
+
+            <!-- ══ 当前进程封锁容器 ══ -->
+            <div class="content-box rounded-lg border border-gray-200 p-4 mb-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                        <span class="iconify text-red-600" data-icon="mdi:shield-lock-outline" data-width="16"></span>
+                        当前进程封锁容器
+                        <span class="badge badge-xs badge-ghost" id="processBlocksCount">0</span>
+                    </h2>
+                    <button onclick="loadProcessBlocks()" class="btn btn-xs btn-ghost gap-1">
+                        <span class="iconify" data-icon="mdi:refresh" data-width="13"></span>
+                        刷新
+                    </button>
+                </div>
+                <div id="processBlocksTable">
+                    <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
                 </div>
             </div>
 
@@ -326,11 +362,13 @@
 $(document).ready(function() {
     refreshAll();
     setInterval(loadBlockedPorts, 15000);
+    setInterval(loadProcessBlocks, 15000);
 });
 
 function refreshAll() {
     loadFirewallSettings();
     loadBlockedPorts();
+    loadProcessBlocks();
     loadBlockedCidrs();
     loadDomainRoutes();
     loadChnCurrentURLs();
@@ -362,7 +400,15 @@ function loadFirewallSettings() {
         $('#toggleFETV4').prop('checked', s.enable_fet_v4);
         $('#toggleFETV6').prop('checked', s.enable_fet_v6);
         $('#toggleProxyBlock').prop('checked', s.enable_proxy_block);
+        $('#toggleProcessBlock').prop('checked', s.enable_process_block);
         $('#inputBlockMinutes').val(s.fet_block_minutes || 2);
+        $('#inputProcessNames').val(s.block_process_names || '');
+        // 进程名行显示/隐藏
+        if (s.enable_process_block) {
+            $('#processBlockNamesRow').removeClass('hidden');
+        } else {
+            $('#processBlockNamesRow').addClass('hidden');
+        }
     });
 }
 
@@ -409,6 +455,23 @@ function saveTextSettings() {
     });
 }
 
+// 保存进程检测目标进程名
+function saveProcessNames() {
+    const names = $('#inputProcessNames').val().trim();
+    if (!names) { toast('error', '进程名不能为空（关闭进程检测请使用开关）'); return; }
+    $.ajax({
+        url: '/api/admin/firewall/settings',
+        method: 'PUT',
+        contentType: 'application/json',
+        data: JSON.stringify({ block_process_names: names }),
+        success: function(res) {
+            if (res.code === 200) toast('success', '已保存，下个检测周期生效');
+            else toast('error', res.message || '保存失败');
+        },
+        error: function() { toast('error', '网络错误'); }
+    });
+}
+
 // ───────────────────── ② 当前封锁端口 ─────────────────────
 function loadBlockedPorts() {
     $.get('/api/admin/firewall/blocked-ports', function(res) {
@@ -443,7 +506,37 @@ function loadBlockedPorts() {
     });
 }
 
-// ───────────────────── ③ 封锁 CIDR ─────────────────────
+// ───────────────────── ③ 进程封锁容器 ─────────────────────
+function loadProcessBlocks() {
+    $.get('/api/admin/firewall/process-blocks', function(res) {
+        if (res.code !== 200) {
+            $('#processBlocksTable').html('<div class="p-4 text-center text-gray-400 text-sm">加载失败</div>');
+            return;
+        }
+        const list = res.data || [];
+        $('#processBlocksCount').text(list.length);
+        if (!list.length) {
+            $('#processBlocksTable').html('<div class="p-4 text-center text-gray-400 text-sm">当前无进程封锁容器</div>');
+            return;
+        }
+        list.sort(function(a, b) { return a.container_name.localeCompare(b.container_name); });
+        let html = '<div class="overflow-x-auto"><table class="table table-xs w-full">';
+        html += '<thead><tr class="text-xs text-gray-500"><th>容器名</th><th>IPv4</th><th>IPv6</th></tr></thead><tbody>';
+        list.forEach(function(e) {
+            html += `<tr>
+                <td class="font-semibold">${e.container_name}</td>
+                <td class="font-mono text-xs">${e.v4 || '—'}</td>
+                <td class="font-mono text-xs">${e.v6 || '—'}</td>
+            </tr>`;
+        });
+        html += '</tbody></table></div>';
+        $('#processBlocksTable').html(html);
+    }).fail(function() {
+        $('#processBlocksTable').html('<div class="p-4 text-center text-gray-400 text-sm">加载失败</div>');
+    });
+}
+
+// ───────────────────── ④ 封锁 CIDR ─────────────────────
 let blockedCidrs = [];
 
 function loadBlockedCidrs() {
