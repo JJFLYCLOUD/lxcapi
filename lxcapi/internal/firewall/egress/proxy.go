@@ -52,11 +52,6 @@ func NewServer(router *Router) *Server {
 	return s
 }
 
-// SetRouter swaps the domain router atomically (hot-reload).
-func (s *Server) SetRouter(r *Router) {
-	s.router.set(r)
-}
-
 // Start begins listening for TPROXY-redirected connections.
 func (s *Server) Start() error {
 	ln, err := tproxyListen(ListenPort)

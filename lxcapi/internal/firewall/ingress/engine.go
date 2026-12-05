@@ -1,6 +1,6 @@
 // Package ingress 实现 lxcfilter 入站防火墙检测引擎。
 // 通过 NFQUEUE 拦截进入容器端口的 TCP 流量，检测全加密代理协议
-//（FET 分析，参考 OpenGFW fet.go）和明文代理协议（SOCKS/HTTP CONNECT），
+// （FET 分析，参考 OpenGFW fet.go）和明文代理协议（SOCKS/HTTP CONNECT），
 // 并根据规则决定 accept 或 drop。
 package ingress
 
@@ -29,9 +29,9 @@ const (
 type Engine struct {
 	mu sync.RWMutex
 
-	ports           map[int]bool // 已注册端口集合
-	enableFET       bool         // 开启 FET 检测
-	enableProxyBlock bool        // 开启代理协议屏蔽
+	ports            map[int]bool // 已注册端口集合
+	enableFET        bool         // 开启 FET 检测
+	enableProxyBlock bool         // 开启代理协议屏蔽
 
 	onBlockPort func(port int) // FET 命中时回调 Manager（端口级封锁）
 
@@ -189,20 +189,4 @@ func (e *Engine) classify(raw []byte) int {
 	}
 
 	return nfqueue.NfAccept
-}
-
-// NftRules 返回针对给定端口和协议的 nftables NFQUEUE 规则字符串列表。
-// priority -150 确保在 lxcnat (-100) 之前运行。
-func NftRules(port int, protocol string) []string {
-	var rules []string
-	protos := []string{protocol}
-	if protocol == "both" {
-		protos = []string{"tcp", "udp"}
-	}
-	for _, proto := range protos {
-		rules = append(rules,
-			fmt.Sprintf("%s dport %d queue num %d bypass", proto, port, queueNum),
-		)
-	}
-	return rules
 }

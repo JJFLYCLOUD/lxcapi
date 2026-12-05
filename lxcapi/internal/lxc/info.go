@@ -10,9 +10,7 @@ type ContainerInfo struct {
 	Status       string                 `json:"status"`
 	Type         string                 `json:"type"`
 	Architecture string                 `json:"architecture"`
-	PID          int                    `json:"pid"`
 	Created      string                 `json:"created_at"`
-	LastUsed     string                 `json:"last_used_at"`
 	Config       map[string]interface{} `json:"config"`
 	Devices      map[string]interface{} `json:"devices"`
 	State        *ContainerState        `json:"state"`
@@ -24,8 +22,6 @@ type ContainerState struct {
 	Disk       map[string]interface{} `json:"disk"`
 	Memory     map[string]interface{} `json:"memory"`
 	Network    map[string]interface{} `json:"network"`
-	Pid        int                    `json:"pid"`
-	Processes  int                    `json:"processes"`
 	CPU        map[string]interface{} `json:"cpu"`
 }
 

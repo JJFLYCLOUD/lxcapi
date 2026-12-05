@@ -9,11 +9,11 @@ type Plugin interface {
 	Name() string
 	Version() string
 	Description() string
-	
+
 	Init() error
 	Start() error
 	Stop() error
-	
+
 	RegisterRoutes(r *gin.Engine)
 	RegisterHooks(h *HookManager)
 }
@@ -21,17 +21,9 @@ type Plugin interface {
 type HookPoint string
 
 const (
-	HookBeforeContainerCreate HookPoint = "before_container_create"
-	HookAfterContainerCreate  HookPoint = "after_container_create"
-	HookBeforeContainerStart  HookPoint = "before_container_start"
-	HookAfterContainerStart   HookPoint = "after_container_start"
-	HookBeforeContainerStop   HookPoint = "before_container_stop"
-	HookAfterContainerStop    HookPoint = "after_container_stop"
-	HookBeforeContainerDelete HookPoint = "before_container_delete"
-	HookAfterContainerDelete  HookPoint = "after_container_delete"
-	HookTrafficOverLimit      HookPoint = "traffic_over_limit"
-	HookIPv4Allocated         HookPoint = "ipv4_allocated"
-	HookIPv4Released          HookPoint = "ipv4_released"
+	HookAfterContainerCreate HookPoint = "after_container_create"
+	HookAfterContainerDelete HookPoint = "after_container_delete"
+	HookTrafficOverLimit     HookPoint = "traffic_over_limit"
 )
 
 type HookFunc func(ctx context.Context, data map[string]interface{}) error
@@ -55,4 +47,3 @@ func (h *HookManager) TriggerAsync(point HookPoint, ctx context.Context, data ma
 		go fn(ctx, data)
 	}
 }
-

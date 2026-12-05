@@ -22,9 +22,6 @@ import (
 	"lxcapi/pkg/logger"
 )
 
-// defaultFETBlockWindow 是未配置 FirewallSettings 时 FET 命中的默认封锁时长。
-const defaultFETBlockWindow = 2 * time.Minute
-
 // Manager is the central controller for all firewall subsystems.
 type Manager struct {
 	mu sync.RWMutex
