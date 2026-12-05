@@ -9,8 +9,8 @@ import (
 	"gorm.io/gorm"
 	"lxcapi/internal/core"
 	"lxcapi/models"
-	"strings"
 	_ "modernc.org/sqlite"
+	"strings"
 )
 
 var DB *gorm.DB
@@ -58,7 +58,10 @@ func Init() error {
 	// memory_swap 由布尔开关改为 MB 数值，需在 AutoMigrate 前转换旧值。
 	migrateLegacyMemorySwap()
 
-	if err := DB.AutoMigrate(
+	// firewall_settings 使用独立的建表/补列逻辑，不交给 AutoMigrate。
+	// 原因：该表 block_process_names 的默认值含 "|"，GORM 的 SQLite 迁移器
+	// 会把它误判为引号，导致其后的列在 ALTER 时无法解析。详见 ensureFirewallSettings。
+	migrateModels := []interface{}{
 		&models.Container{},
 		&models.PortMappingV4{},
 		&models.PortMappingV6{},
@@ -72,10 +75,17 @@ func Init() error {
 		&models.IPPoolSettings{},
 		&models.AccessToken{},
 		&models.IPv6NeighborConfig{},
-		&models.FirewallSettings{},
 		&models.DomainRoute{},
 		&models.BlockedCIDR{},
-	); err != nil {
+	}
+	if DB.Dialector.Name() != "sqlite" {
+		// 非 SQLite 驱动没有上述解析缺陷，仍交给 AutoMigrate。
+		migrateModels = append(migrateModels, &models.FirewallSettings{})
+	} else {
+		ensureFirewallSettings()
+	}
+
+	if err := DB.AutoMigrate(migrateModels...); err != nil {
 		return err
 	}
 
@@ -209,6 +219,90 @@ func migrateLegacyMemorySwap() {
 	}
 }
 
+// ensureFirewallSettings 为 SQLite 独立维护 firewall_settings 表结构。
+//
+// 该表不能交给 AutoMigrate：block_process_names 的默认值形如 "xrayr|v2bx|..."，
+// GORM 的 SQLite 迁移器解析建表 DDL 时会把 "|" 误当作引号分隔符，导致其后
+// 声明的列被吞并；一旦需要 ALTER 这些列（如 process_scan_interval），就会报
+// "field `process_scan_interval` not found in origin ddl"。
+//
+// 这里用 PRAGMA + ALTER 做幂等的建表与补列，全程不解析 DDL。
+func ensureFirewallSettings() {
+	m := DB.Migrator()
+	if !m.HasTable(&models.FirewallSettings{}) {
+		if err := m.CreateTable(&models.FirewallSettings{}); err != nil {
+			fmt.Printf("创建 firewall_settings 表失败: %v\n", err)
+		}
+		return
+	}
+
+	// 补齐历史版本缺失的列（AddColumn 直接执行 ALTER，不解析 DDL）。
+	// 遍历模型字段而非硬编码，后续新增字段也能自动补齐。
+	stmt := &gorm.Statement{DB: DB}
+	if err := stmt.Parse(&models.FirewallSettings{}); err != nil {
+		fmt.Printf("解析 firewall_settings 模型失败: %v\n", err)
+		return
+	}
+	for _, name := range stmt.Schema.DBNames {
+		if !m.HasColumn(&models.FirewallSettings{}, name) {
+			if err := m.AddColumn(&models.FirewallSettings{}, name); err != nil {
+				fmt.Printf("补充 firewall_settings.%s 列失败: %v\n", name, err)
+			}
+		}
+	}
+
+	// process_scan_interval 若定义与模型不一致（无默认值/默认值非 60/可空），
+	// 重建该列以匹配 integer NOT NULL DEFAULT 60。
+	type pragmaColumn struct {
+		Name      string
+		Type      string
+		NotNull   int
+		DfltValue sql.NullString
+	}
+	var cols []pragmaColumn
+	if err := DB.Raw("PRAGMA table_info(firewall_settings)").Scan(&cols).Error; err != nil {
+		return
+	}
+
+	var existing *pragmaColumn
+	for i := range cols {
+		if cols[i].Name == "process_scan_interval" {
+			existing = &cols[i]
+			break
+		}
+	}
+	if existing == nil {
+		return
+	}
+
+	const def = "60"
+	isInt := strings.Contains(strings.ToUpper(existing.Type), "INT")
+	isDefault := strings.Trim(existing.DfltValue.String, "'\"") == def
+	if existing.NotNull == 1 && isInt && isDefault {
+		return
+	}
+
+	// SQLite 无法直接修改列默认值：新增正确列 → 拷数据 → 删旧列 → 改名
+	if m.HasColumn(&models.FirewallSettings{}, "process_scan_interval_new") {
+		_ = DB.Exec("ALTER TABLE firewall_settings DROP COLUMN `process_scan_interval_new`").Error
+	}
+	if err := DB.Exec("ALTER TABLE firewall_settings ADD COLUMN `process_scan_interval_new` INTEGER NOT NULL DEFAULT " + def).Error; err != nil {
+		fmt.Printf("迁移 firewall_settings.process_scan_interval 失败 (add new): %v\n", err)
+		return
+	}
+	if err := DB.Exec("UPDATE firewall_settings SET `process_scan_interval_new` = CASE WHEN `process_scan_interval` > 0 THEN `process_scan_interval` ELSE " + def + " END").Error; err != nil {
+		fmt.Printf("迁移 firewall_settings.process_scan_interval 失败 (copy): %v\n", err)
+		return
+	}
+	if err := DB.Exec("ALTER TABLE firewall_settings DROP COLUMN `process_scan_interval`").Error; err != nil {
+		fmt.Printf("迁移 firewall_settings.process_scan_interval 失败 (drop): %v\n", err)
+		return
+	}
+	if err := DB.Exec("ALTER TABLE firewall_settings RENAME COLUMN `process_scan_interval_new` TO `process_scan_interval`").Error; err != nil {
+		fmt.Printf("迁移 firewall_settings.process_scan_interval 失败 (rename): %v\n", err)
+	}
+}
+
 // migrateLockedToTrafficOver 将旧列 locked 的数据迁移到 traffic_over 并删除旧列。
 func migrateLockedToTrafficOver() {
 	if !DB.Migrator().HasColumn(&models.Container{}, "locked") {
@@ -239,4 +333,3 @@ func dropLegacyColumns() {
 		}
 	}
 }
-
