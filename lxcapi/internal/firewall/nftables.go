@@ -108,9 +108,17 @@ func RemovePortQueueRule(port int, protocol string) {
 // AddTProxyEgressRule 在 lxcfilter prerouting 添加 TPROXY 规则，
 // 将容器出站 TCP 流量重定向到本机 TproxyPort，并打上 tproxyMark。
 // bridgeIface 是 LXC bridge 网卡名称（如 incusbr0）。
+//
+// 规则顺序：
+//  1. 目标为本机地址放行（容器访问宿主机服务不走 TPROXY）
+//  2. 已由代理透明 socket 接管的连接：仅打 mark 后放行，避免重复走 TPROXY
+//  3. 其余出站 TCP：TPROXY 重定向到代理端口
 func AddTProxyEgressRule(bridgeIface string) error {
 	port := fmt.Sprintf("%d", TproxyPort)
 	mark := fmt.Sprintf("0x%x", tproxyMark)
+
+	// 先清空 prerouting 链，保证重复调用（服务重载/重启）不会叠加规则。
+	flushChain(filterTable, "prerouting")
 
 	// 先放行目标为本机地址的流量（容器访问宿主机服务不走 TPROXY）
 	fibArgs := []string{
@@ -120,6 +128,23 @@ func AddTProxyEgressRule(bridgeIface string) error {
 	out, err := exec.Command("nft", fibArgs...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("nft 添加 TPROXY 放行规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	// 已建立连接的快速路径：代理 accept() 出来的 socket 带 IP_TRANSPARENT，
+	// 属于该 socket 的后续报文只需打 mark（策略路由仍把包送回本机代理 socket），
+	// 不必再次执行 TPROXY 查找。
+	// 注意不能用 "ct state established accept"：那样不会打 mark，包会被正常
+	// 转发到远端而不是交给本机代理，已建立的连接会直接中断。
+	sockArgs := []string{
+		"add", "rule", "inet", filterTable, "prerouting",
+		"iifname", bridgeIface,
+		"meta", "l4proto", "tcp",
+		"socket", "transparent", "1",
+		"meta", "mark", "set", mark, "accept",
+	}
+	out, err = exec.Command("nft", sockArgs...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 添加 TPROXY 已连接快速路径失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	// 仅 TCP 走 TPROXY（UDP 未实现中继，拦截会破坏 DNS）。
