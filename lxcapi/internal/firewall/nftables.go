@@ -33,6 +33,9 @@ func InitNftFilterTable() error {
 		// prerouting chain: TPROXY 出站流量须在 prerouting 拦截
 		{"add", "chain", "inet", filterTable, "prerouting",
 			"{", "type", "filter", "hook", "prerouting", "priority", "-150", ";", "}"},
+		// DNS 劫持 nat 链：优先级早于 filter/TProxy，确保 DNS 不被代理
+		{"add", "chain", "inet", filterTable, dnsHijackChain,
+			"{", "type", "nat", "hook", "prerouting", "priority", "-160", ";", "}"},
 	}
 	for _, args := range cmds {
 		out, err := exec.Command("nft", args...).CombinedOutput()
@@ -109,6 +112,25 @@ func RemovePortQueueRule(port int, protocol string) {
 			}
 		}
 	}
+}
+
+// SyncDNSHijack 配置/清除容器 DNS 劫持规则。
+// 将 bridge 上所有 UDP/TCP 53 查询重定向到 bridge 本机 dnsmasq（redirect 到 :53）。
+func SyncDNSHijack(bridgeIface string, enabled bool) error {
+	flushChain(filterTable, dnsHijackChain)
+	if !enabled || bridgeIface == "" {
+		return nil
+	}
+	for _, proto := range []string{"udp", "tcp"} {
+		args := []string{"add", "rule", "inet", filterTable, dnsHijackChain,
+			"iifname", bridgeIface, proto, "dport", "53", "redirect", "to", ":53"}
+		out, err := exec.Command("nft", args...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("nft 添加 DNS 劫持规则失败(%s): %v (%s)", proto, err, strings.TrimSpace(string(out)))
+		}
+	}
+	logger.OK("防火墙: DNS 劫持已启用 (iif=%s → :53)", bridgeIface)
+	return nil
 }
 
 // InitEgressHijackSet 创建出站 TPROXY 劫持范围集合（IPv4）。
@@ -325,6 +347,9 @@ const (
 
 	// 出站 TPROXY 劫持范围：只有目标 IPv4 在此集合内才进入代理
 	egressHijackSet4 = "egress_hijack4"
+
+	// DNS 劫持链：把容器 DNS 查询重定向到 bridge 上的 Incus dnsmasq
+	dnsHijackChain = "dnshijack"
 )
 
 // AddBlockedDropRules 添加"拒绝名单来源访问容器端口"规则（forward 链最前）。

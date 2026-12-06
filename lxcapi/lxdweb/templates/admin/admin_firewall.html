@@ -219,7 +219,7 @@
                     </div>
                 </div>
                 <div class="text-xs text-gray-400 mb-2">
-                    每行一个域名；保存到数据库并写入 Incus dnsmasq 的 address=/domain/#（0.0.0.0/::），不自动重载 dnsmasq。
+                    每行一个域名；保存到数据库并写入 Incus dnsmasq 的 address=/domain/#（0.0.0.0/::）。启用后会自动劫持容器 DNS 查询，自定义 DNS 也会被重定向到 bridge dnsmasq。
                 </div>
                 <textarea id="dnsBlacklistInput" class="textarea textarea-bordered w-full h-24 text-xs font-mono"
                     placeholder="example.com&#10;ads.example.com"></textarea>
@@ -828,8 +828,8 @@ function saveDNSBlacklist() {
         data: JSON.stringify({ domains: domains }),
         success: function(res) {
             if (res.code === 200) {
-                toast('success', 'DNS 黑名单已写入 Incus 配置');
-                $('#dnsBlacklistStatus').text('已写入配置，未重载 dnsmasq');
+                toast('success', 'DNS 黑名单已保存');
+                $('#dnsBlacklistStatus').text('已保存配置');
             } else {
                 toast('error', res.message || '保存失败');
                 $('#dnsBlacklistStatus').text('');

@@ -95,8 +95,12 @@ func (m *Manager) SaveDNSBlacklist(raw string) ([]string, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if err := ApplyDNSBlacklist(domains); err != nil {
-		return domains, fmt.Errorf("黑名单已保存到数据库，但写入 Incus 配置失败: %w", err)
+	applyErr := ApplyDNSBlacklist(domains)
+	if m.runningNow() {
+		m.syncDNSHijack()
+	}
+	if applyErr != nil {
+		return domains, fmt.Errorf("黑名单已保存到数据库，但写入 Incus 配置失败: %w", applyErr)
 	}
 	return domains, nil
 }

@@ -561,7 +561,7 @@ func PutDNSBlacklist(c *gin.Context) {
 	}
 	response.Success(c, gin.H{
 		"domains": strings.Join(domains, "\n"),
-		"message": "已写入 Incus 配置，未重载 dnsmasq",
+		"message": "已保存配置",
 	})
 }
 

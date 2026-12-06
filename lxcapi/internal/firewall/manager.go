@@ -149,6 +149,8 @@ func (m *Manager) startRuntime() error {
 	}
 	m.rulesMu.Unlock()
 
+	m.syncDNSHijack()
+
 	// 2. 后台加载 CNIP 集合，避免几千条 nft 写入阻塞启动流程。
 	//    两个缓存文件都存在时直接使用，不再联网；任一缺失才下载两族。
 	go func() {
@@ -209,6 +211,21 @@ func (m *Manager) startRuntime() error {
 
 	logger.OK("防火墙运行时已启动")
 	return nil
+}
+
+// syncDNSHijack 根据当前 DNS 黑名单是否为空，启用或清除容器 DNS 劫持。
+func (m *Manager) syncDNSHijack() {
+	m.mu.RLock()
+	text := m.settings.DNSBlacklist
+	iface := m.bridgeIface
+	m.mu.RUnlock()
+
+	enabled := strings.TrimSpace(text) != ""
+	m.rulesMu.Lock()
+	defer m.rulesMu.Unlock()
+	if err := SyncDNSHijack(iface, enabled); err != nil {
+		logger.Warn("防火墙: DNS 劫持规则同步失败: %v", err)
+	}
 }
 
 // startEgress 启动出站域名分流（TPROXY + 代理服务器）。
