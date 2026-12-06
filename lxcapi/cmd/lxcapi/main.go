@@ -386,6 +386,7 @@ func main() {
 		adminAPI.DELETE("/firewall/domain-routes/:id", admin.DeleteDomainRoute)
 		adminAPI.GET("/firewall/blocked-cidrs", admin.ListBlockedCIDRs)
 		adminAPI.POST("/firewall/blocked-cidrs", admin.CreateBlockedCIDR)
+		adminAPI.PUT("/firewall/blocked-cidrs/:id", admin.UpdateBlockedCIDR)
 		adminAPI.DELETE("/firewall/blocked-cidrs/:id", admin.DeleteBlockedCIDR)
 		adminAPI.POST("/firewall/chnroutes/update", admin.UpdateChnRoutes)
 		adminAPI.GET("/firewall/chnroutes/current-urls", admin.GetChnCurrentURLs)

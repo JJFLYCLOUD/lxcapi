@@ -206,26 +206,48 @@
                 </div>
             </div>
 
-            <!-- ══ DNS 黑名单 ══ -->
-            <div class="content-box rounded-lg border border-gray-200 p-4 mb-4">
-                <div class="flex items-center justify-between mb-3">
-                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
-                        <span class="iconify text-purple-500" data-icon="mdi:dns" data-width="16"></span>
-                        DNS 黑名单
-                    </h2>
-                    <div class="flex items-center gap-2">
-                        <button onclick="saveDNSBlacklist()" class="btn btn-xs btn-primary">保存</button>
-                        <span id="dnsBlacklistStatus" class="text-xs text-gray-400"></span>
+            <!-- ══ DNS 黑名单 + 手动封锁（并排） ══ -->
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+
+                <!-- DNS 黑名单 -->
+                <div class="content-box rounded-lg border border-gray-200 p-4">
+                    <div class="flex items-center justify-between mb-3">
+                        <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                            <span class="iconify text-purple-500" data-icon="mdi:dns" data-width="16"></span>
+                            DNS 黑名单
+                        </h2>
+                        <div class="flex items-center gap-2">
+                            <button onclick="saveDNSBlacklist()" class="btn btn-xs btn-primary">保存</button>
+                            <span id="dnsBlacklistStatus" class="text-xs text-gray-400"></span>
+                        </div>
+                    </div>
+                    <div class="text-xs text-gray-400 mb-2">
+                        每行一个域名；保存到数据库并写入 Incus dnsmasq 的 address=/domain/#（0.0.0.0/::）。启用后会自动劫持容器 DNS 查询，自定义 DNS 也会被重定向到 bridge dnsmasq。
+                    </div>
+                    <textarea id="dnsBlacklistInput" class="textarea textarea-bordered w-full h-24 text-xs font-mono"
+                        placeholder="example.com&#10;ads.example.com"></textarea>
+                </div>
+
+                <!-- 手动封锁 -->
+                <div class="content-box rounded-lg border border-gray-200 p-4">
+                    <div class="flex items-center justify-between mb-3">
+                        <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                            <span class="iconify text-red-500" data-icon="mdi:ip-network-outline" data-width="16"></span>
+                            手动封锁
+                            <span class="badge badge-xs badge-ghost" id="blockedCidrsCount">0</span>
+                        </h2>
+                        <button onclick="showCidrModal()" class="btn btn-xs btn-primary gap-1">
+                            <span class="iconify" data-icon="mdi:plus" data-width="13"></span>
+                            新增规则
+                        </button>
+                    </div>
+                    <div id="blockedCidrsTable">
+                        <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
                     </div>
                 </div>
-                <div class="text-xs text-gray-400 mb-2">
-                    每行一个域名；保存到数据库并写入 Incus dnsmasq 的 address=/domain/#（0.0.0.0/::）。启用后会自动劫持容器 DNS 查询，自定义 DNS 也会被重定向到 bridge dnsmasq。
-                </div>
-                <textarea id="dnsBlacklistInput" class="textarea textarea-bordered w-full h-24 text-xs font-mono"
-                    placeholder="example.com&#10;ads.example.com"></textarea>
             </div>
 
-            <!-- ══ 临时封锁端口 + 永久封锁 CIDR（并排） ══ -->
+            <!-- ══ 临时封锁端口 + 当前进程封锁容器（并排） ══ -->
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
 
                 <!-- 临时封锁端口 -->
@@ -246,40 +268,22 @@
                     </div>
                 </div>
 
-                <!-- 永久封锁 CIDR -->
+                <!-- 当前进程封锁容器 -->
                 <div class="content-box rounded-lg border border-gray-200 p-4">
                     <div class="flex items-center justify-between mb-3">
                         <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
-                            <span class="iconify text-red-500" data-icon="mdi:ip-network-outline" data-width="16"></span>
-                            永久封锁 CIDR
-                            <span class="badge badge-xs badge-ghost" id="blockedCidrsCount">0</span>
+                            <span class="iconify text-red-600" data-icon="mdi:shield-lock-outline" data-width="16"></span>
+                            当前进程封锁容器
+                            <span class="badge badge-xs badge-ghost" id="processBlocksCount">0</span>
                         </h2>
-                        <button onclick="showCidrModal()" class="btn btn-xs btn-primary gap-1">
-                            <span class="iconify" data-icon="mdi:plus" data-width="13"></span>
-                            新增 CIDR
+                        <button onclick="loadProcessBlocks()" class="btn btn-xs btn-ghost gap-1">
+                            <span class="iconify" data-icon="mdi:refresh" data-width="13"></span>
+                            刷新
                         </button>
                     </div>
-                    <div id="blockedCidrsTable">
+                    <div id="processBlocksTable">
                         <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
                     </div>
-                </div>
-            </div>
-
-            <!-- ══ 当前进程封锁容器 ══ -->
-            <div class="content-box rounded-lg border border-gray-200 p-4 mb-4">
-                <div class="flex items-center justify-between mb-3">
-                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
-                        <span class="iconify text-red-600" data-icon="mdi:shield-lock-outline" data-width="16"></span>
-                        当前进程封锁容器
-                        <span class="badge badge-xs badge-ghost" id="processBlocksCount">0</span>
-                    </h2>
-                    <button onclick="loadProcessBlocks()" class="btn btn-xs btn-ghost gap-1">
-                        <span class="iconify" data-icon="mdi:refresh" data-width="13"></span>
-                        刷新
-                    </button>
-                </div>
-                <div id="processBlocksTable">
-                    <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
                 </div>
             </div>
 
@@ -288,14 +292,37 @@
 
     {{template "admin/admin_footer.html" .}}
 
-    <!-- 封锁 CIDR Modal -->
+    <!-- 手动封锁 Modal -->
     <dialog id="cidrModal" class="modal">
         <div class="modal-box max-w-md">
-            <h3 class="font-bold text-base mb-4">新增封锁 CIDR</h3>
+            <h3 class="font-bold text-base mb-4" id="cidrModalTitle">新增手动封锁规则</h3>
             <form id="cidrForm" class="space-y-3">
+                <input type="hidden" id="cidrId">
                 <div class="form-control">
                     <label class="label py-1"><span class="label-text text-xs">CIDR</span></label>
                     <input type="text" id="cidrValue" class="input input-bordered input-sm font-mono" placeholder="如 1.2.3.0/24 或 2001:db8::/32" required>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                    <div class="form-control">
+                        <label class="label py-1"><span class="label-text text-xs">方向</span></label>
+                        <select id="cidrDirection" class="select select-bordered select-sm">
+                            <option value="inbound">入站</option>
+                            <option value="outbound">出站</option>
+                            <option value="both">双向</option>
+                        </select>
+                    </div>
+                    <div class="form-control">
+                        <label class="label py-1"><span class="label-text text-xs">协议</span></label>
+                        <select id="cidrProtocol" class="select select-bordered select-sm">
+                            <option value="both">TCP + UDP</option>
+                            <option value="tcp">TCP</option>
+                            <option value="udp">UDP</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text text-xs">目的端口（留空 = 全端口）</span></label>
+                    <input type="text" id="cidrPorts" class="input input-bordered input-sm font-mono" placeholder="如 80,443,1000-2000；留空表示全端口">
                 </div>
                 <div class="form-control">
                     <label class="label py-1"><span class="label-text text-xs">来源</span></label>
@@ -590,18 +617,32 @@ function loadBlockedCidrs() {
     });
 }
 
+function blockedDirectionLabel(v) {
+    return { inbound: '入站', outbound: '出站', both: '双向' }[v] || '入站';
+}
+function blockedProtocolLabel(v) {
+    return { tcp: 'TCP', udp: 'UDP', both: 'TCP+UDP' }[v] || 'TCP+UDP';
+}
+function blockedPortsLabel(v) {
+    return (!v || v === 'all') ? '全部' : v;
+}
+
 function renderBlockedCidrs() {
     if (!blockedCidrs.length) {
-        $('#blockedCidrsTable').html('<div class="p-4 text-center text-gray-400 text-sm">暂无封锁 CIDR</div>');
+        $('#blockedCidrsTable').html('<div class="p-4 text-center text-gray-400 text-sm">暂无手动封锁规则</div>');
         return;
     }
     let html = '<div class="overflow-x-auto"><table class="table table-xs w-full">';
-    html += '<thead><tr class="text-xs text-gray-500"><th>CIDR</th><th>备注</th><th class="text-right">操作</th></tr></thead><tbody>';
+    html += '<thead><tr class="text-xs text-gray-500"><th>CIDR</th><th>方向</th><th>协议</th><th>端口</th><th>备注</th><th class="text-right">操作</th></tr></thead><tbody>';
     blockedCidrs.forEach(function(r) {
         html += `<tr>
             <td class="font-mono">${r.cidr}</td>
-            <td class="text-gray-500 max-w-40 truncate">${r.comment || '—'}</td>
-            <td class="text-right">
+            <td class="text-xs">${blockedDirectionLabel(r.direction)}</td>
+            <td class="text-xs">${blockedProtocolLabel(r.protocol)}</td>
+            <td class="text-xs font-mono">${blockedPortsLabel(r.ports)}</td>
+            <td class="text-gray-500 max-w-32 truncate" title="${r.comment || ''}">${r.comment || '—'}</td>
+            <td class="text-right whitespace-nowrap">
+                <button onclick="showCidrModal(${r.id})" class="btn btn-xs btn-outline">编辑</button>
                 <button onclick="deleteCidr(${r.id})" class="btn btn-xs btn-error btn-outline">删除</button>
             </td>
         </tr>`;
@@ -610,14 +651,30 @@ function renderBlockedCidrs() {
     $('#blockedCidrsTable').html(html);
 }
 
-function showCidrModal() {
+function showCidrModal(id) {
     document.getElementById('cidrForm').reset();
+    $('#cidrId').val('');
+    $('#cidrDirection').val('inbound');
+    $('#cidrProtocol').val('both');
     $('#cidrSource').val('manual');
+    $('#cidrModalTitle').text('新增手动封锁规则');
+    if (id) {
+        const r = blockedCidrs.find(x => x.id === id);
+        if (!r) return;
+        $('#cidrModalTitle').text('编辑手动封锁规则');
+        $('#cidrId').val(r.id);
+        $('#cidrValue').val(r.cidr);
+        $('#cidrDirection').val(r.direction || 'inbound');
+        $('#cidrProtocol').val(r.protocol || 'both');
+        $('#cidrPorts').val(r.ports === 'all' ? '' : (r.ports || ''));
+        $('#cidrSource').val(r.source || 'manual');
+        $('#cidrComment').val(r.comment || '');
+    }
     document.getElementById('cidrModal').showModal();
 }
 
 function deleteCidr(id) {
-    if (!confirm('确认删除该封锁 CIDR？')) return;
+    if (!confirm('确认删除该手动封锁规则？')) return;
     $.ajax({
         url: '/api/admin/firewall/blocked-cidrs/' + id,
         method: 'DELETE',
@@ -631,23 +688,27 @@ function deleteCidr(id) {
 
 $('#cidrForm').on('submit', function(e) {
     e.preventDefault();
+    const id = $('#cidrId').val();
     const payload = {
-        cidr:    $('#cidrValue').val().trim(),
-        source:  $('#cidrSource').val().trim() || 'manual',
-        comment: $('#cidrComment').val().trim()
+        cidr:      $('#cidrValue').val().trim(),
+        direction: $('#cidrDirection').val(),
+        protocol:  $('#cidrProtocol').val(),
+        ports:     $('#cidrPorts').val().trim(),
+        source:    $('#cidrSource').val().trim() || 'manual',
+        comment:   $('#cidrComment').val().trim()
     };
     $.ajax({
-        url: '/api/admin/firewall/blocked-cidrs',
-        method: 'POST',
+        url: id ? '/api/admin/firewall/blocked-cidrs/' + id : '/api/admin/firewall/blocked-cidrs',
+        method: id ? 'PUT' : 'POST',
         contentType: 'application/json',
         data: JSON.stringify(payload),
         success: function(res) {
             if (res.code === 200) {
-                toast('success', '已添加');
+                toast('success', id ? '已更新' : '已添加');
                 document.getElementById('cidrModal').close();
                 loadBlockedCidrs();
             } else {
-                toast('error', res.message || '添加失败');
+                toast('error', res.message || '保存失败');
             }
         },
         error: function() { toast('error', '网络错误'); }

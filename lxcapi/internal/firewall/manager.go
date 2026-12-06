@@ -729,6 +729,7 @@ func (m *Manager) ReloadBlockedCIDRs() error {
 func (m *Manager) reloadBlockedCIDRs() error {
 	m.mu.RLock()
 	raw := m.settings.BlockedCIDRsJSON
+	bridgeIface := m.bridgeIface
 	m.mu.RUnlock()
 
 	var rows []models.BlockedCIDR
@@ -737,13 +738,9 @@ func (m *Manager) reloadBlockedCIDRs() error {
 			return fmt.Errorf("解析永久封锁 CIDR 配置失败: %w", err)
 		}
 	}
-	cidrs := make([]string, 0, len(rows))
-	for _, r := range rows {
-		cidrs = append(cidrs, r.CIDR)
-	}
 	m.rulesMu.Lock()
 	defer m.rulesMu.Unlock()
-	return SyncBlockedCIDRs(cidrs)
+	return SyncBlockedCIDRs(rows, bridgeIface)
 }
 
 // onFETHit is called by the ingress Engine when FET is detected on a port.

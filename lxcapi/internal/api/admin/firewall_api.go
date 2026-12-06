@@ -350,9 +350,12 @@ func ListBlockedCIDRs(c *gin.Context) {
 // CreateBlockedCIDR POST /api/admin/firewall/blocked-cidrs
 func CreateBlockedCIDR(c *gin.Context) {
 	var req struct {
-		CIDR    string `json:"cidr" binding:"required"`
-		Source  string `json:"source"`
-		Comment string `json:"comment"`
+		CIDR      string `json:"cidr" binding:"required"`
+		Direction string `json:"direction"`
+		Protocol  string `json:"protocol"`
+		Ports     string `json:"ports"`
+		Source    string `json:"source"`
+		Comment   string `json:"comment"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
@@ -368,6 +371,11 @@ func CreateBlockedCIDR(c *gin.Context) {
 			return
 		}
 	}
+	direction, protocol, ports, err := normalizeBlockedRule(req.Direction, req.Protocol, req.Ports)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	fw := firewall.GlobalManager
 	if fw == nil {
 		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
@@ -379,10 +387,13 @@ func CreateBlockedCIDR(c *gin.Context) {
 		return
 	}
 	row := models.BlockedCIDR{
-		ID:      nextBlockedCIDRID(rows),
-		CIDR:    cidr,
-		Source:  req.Source,
-		Comment: req.Comment,
+		ID:        nextBlockedCIDRID(rows),
+		CIDR:      cidr,
+		Direction: direction,
+		Protocol:  protocol,
+		Ports:     ports,
+		Source:    req.Source,
+		Comment:   req.Comment,
 	}
 	rows = append(rows, row)
 	if err := fw.SaveBlockedCIDRs(rows); err != nil {
@@ -391,6 +402,92 @@ func CreateBlockedCIDR(c *gin.Context) {
 	}
 	fw.ReloadBlockedCIDRs()
 	response.Success(c, row)
+}
+
+// UpdateBlockedCIDR PUT /api/admin/firewall/blocked-cidrs/:id
+func UpdateBlockedCIDR(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "无效 ID")
+		return
+	}
+	var req struct {
+		CIDR      *string `json:"cidr"`
+		Direction *string `json:"direction"`
+		Protocol  *string `json:"protocol"`
+		Ports     *string `json:"ports"`
+		Source    *string `json:"source"`
+		Comment   *string `json:"comment"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	rows, err := fw.GetBlockedCIDRs()
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "读取封锁名单失败: "+err.Error())
+		return
+	}
+	idx := -1
+	for i := range rows {
+		if rows[i].ID == uint(id) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		response.Error(c, http.StatusNotFound, "规则不存在")
+		return
+	}
+	row := &rows[idx]
+
+	cidr := row.CIDR
+	if req.CIDR != nil {
+		cidr = strings.TrimSpace(*req.CIDR)
+	}
+	if _, _, err := net.ParseCIDR(cidr); err != nil {
+		if ip := net.ParseIP(cidr); ip == nil {
+			response.Error(c, http.StatusBadRequest, "无效的 CIDR 或 IP 地址")
+			return
+		}
+	}
+	direction, protocol, ports, err := normalizeBlockedRule(
+		derefString(req.Direction, row.Direction),
+		derefString(req.Protocol, row.Protocol),
+		derefString(req.Ports, row.Ports),
+	)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	row.CIDR = cidr
+	row.Direction = direction
+	row.Protocol = protocol
+	row.Ports = ports
+	if req.Source != nil {
+		row.Source = *req.Source
+	}
+	if req.Comment != nil {
+		row.Comment = *req.Comment
+	}
+	if err := fw.SaveBlockedCIDRs(rows); err != nil {
+		response.Error(c, http.StatusInternalServerError, "更新失败: "+err.Error())
+		return
+	}
+	fw.ReloadBlockedCIDRs()
+	response.Success(c, *row)
+}
+
+func derefString(v *string, fallback string) string {
+	if v != nil {
+		return *v
+	}
+	return fallback
 }
 
 // DeleteBlockedCIDR DELETE /api/admin/firewall/blocked-cidrs/:id
@@ -574,6 +671,62 @@ func GetProcessBlocks(c *gin.Context) {
 		return
 	}
 	response.Success(c, fw.GetProcessBlockedContainers())
+}
+
+// normalizeBlockedRule 校验方向、协议和端口，返回规范化值。
+func normalizeBlockedRule(direction, protocol, ports string) (string, string, string, error) {
+	direction = strings.ToLower(strings.TrimSpace(direction))
+	if direction == "" {
+		direction = "inbound"
+	}
+	switch direction {
+	case "inbound", "outbound", "both":
+	default:
+		return "", "", "", fmt.Errorf("无效方向: %s", direction)
+	}
+
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	if protocol == "" {
+		protocol = "both"
+	}
+	switch protocol {
+	case "tcp", "udp", "both":
+	default:
+		return "", "", "", fmt.Errorf("无效协议: %s", protocol)
+	}
+
+	ports = strings.ToLower(strings.TrimSpace(ports))
+	if ports == "" || ports == "all" {
+		return direction, protocol, "all", nil
+	}
+
+	var normalized []string
+	for _, part := range strings.FieldsFunc(ports, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' '
+	}) {
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "-") {
+			bounds := strings.SplitN(part, "-", 2)
+			start, err1 := strconv.Atoi(strings.TrimSpace(bounds[0]))
+			end, err2 := strconv.Atoi(strings.TrimSpace(bounds[1]))
+			if err1 != nil || err2 != nil || start < 1 || end > 65535 || start > end {
+				return "", "", "", fmt.Errorf("无效端口范围: %s", part)
+			}
+			normalized = append(normalized, fmt.Sprintf("%d-%d", start, end))
+			continue
+		}
+		port, err := strconv.Atoi(part)
+		if err != nil || port < 1 || port > 65535 {
+			return "", "", "", fmt.Errorf("无效端口: %s", part)
+		}
+		normalized = append(normalized, fmt.Sprintf("%d", port))
+	}
+	if len(normalized) == 0 {
+		return direction, protocol, "all", nil
+	}
+	return direction, protocol, strings.Join(normalized, ","), nil
 }
 
 // normalizeHijackCIDRs 校验劫持 CIDR（仅 IPv4）并规范化为 JSON 数组。

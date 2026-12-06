@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"lxcapi/models"
 	"lxcapi/pkg/logger"
 )
 
@@ -36,6 +37,8 @@ func InitNftFilterTable() error {
 		// DNS 劫持 nat 链：优先级早于 filter/TProxy，确保 DNS 不被代理
 		{"add", "chain", "inet", filterTable, dnsHijackChain,
 			"{", "type", "nat", "hook", "prerouting", "priority", "-160", ";", "}"},
+		// 手动封锁规则链（regular chain，由 forward 链 jump）
+		{"add", "chain", "inet", filterTable, blockedChain},
 	}
 	for _, args := range cmds {
 		out, err := exec.Command("nft", args...).CombinedOutput()
@@ -338,8 +341,8 @@ func findHandles(table, chain string, groups []string) []string {
 // --- BlockedCIDR 名单（nftables named set）---
 
 const (
-	blockedSet4 = "blocked4"
-	blockedSet6 = "blocked6"
+	// 手动封锁规则链（由 forward 链跳转）
+	blockedChain = "blocked"
 
 	// 进程检测封锁集合：命中进程的容器 IP（daddr 匹配，CNIP 源 drop）
 	pblockSet4 = "pblock4"
@@ -352,16 +355,11 @@ const (
 	dnsHijackChain = "dnshijack"
 )
 
-// AddBlockedDropRules 添加"拒绝名单来源访问容器端口"规则（forward 链最前）。
-// reloadIngressRules flush 链后需重新调用。
+// AddBlockedDropRules 在 forward 链插入跳转到手动封锁链的规则。
+// SyncPortsFromMappings flush 链后需重新调用。
 func AddBlockedDropRules() {
-	cmds := [][]string{
-		{"insert", "rule", "inet", filterTable, filterChain, "ip", "saddr", "@" + blockedSet4, "drop"},
-		{"insert", "rule", "inet", filterTable, filterChain, "ip6", "saddr", "@" + blockedSet6, "drop"},
-	}
-	for _, args := range cmds {
-		exec.Command("nft", args...).Run()
-	}
+	exec.Command("nft", "insert", "rule", "inet", filterTable, filterChain,
+		"jump", blockedChain).Run()
 }
 
 // AddProcessBlockRules 在 forward 链添加"命中进程容器 IP 收到 CNIP 流量则 drop"规则。
@@ -425,21 +423,6 @@ func FlushProcessBlockSets() {
 }
 
 func InitBlockedSets() error {
-	cmds := [][]string{
-		{"add", "set", "inet", filterTable, blockedSet4,
-			"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "auto-merge", ";", "}"},
-		{"add", "set", "inet", filterTable, blockedSet6,
-			"{", "type", "ipv6_addr", ";", "flags", "interval", ";", "auto-merge", ";", "}"},
-	}
-	for _, args := range cmds {
-		out, err := exec.Command("nft", args...).CombinedOutput()
-		if err != nil {
-			msg := strings.TrimSpace(string(out))
-			if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
-				return fmt.Errorf("nft %v 失败: %v (%s)", args, err, msg)
-			}
-		}
-	}
 	AddBlockedDropRules()
 	return nil
 }
@@ -486,24 +469,120 @@ func splitValidBlockEntries(items []string) (v4, v6 []string, invalid int) {
 	return v4, v6, invalid
 }
 
-// SyncBlockedCIDRs 用给定 CIDR 列表整体重建 blocked4/blocked6 集合内容。
-// 会先过滤非法条目；若名单非空但没有任何有效条目，则保留现有规则不动。
-func SyncBlockedCIDRs(cidrs []string) error {
-	v4, v6, invalid := splitValidBlockEntries(cidrs)
-	if len(cidrs) > 0 && len(v4)+len(v6) == 0 {
-		return fmt.Errorf("封锁名单无有效 IP/CIDR（非法 %d 条），已保留原规则", invalid)
-	}
-	if invalid > 0 {
-		logger.Warn("防火墙: 忽略 %d 条非法封锁名单条目", invalid)
+// SyncBlockedCIDRs 根据手动封锁规则重建 blocked 链。
+// 规则只作用于容器网络：入站匹配 oifname，出站匹配 iifname。
+func SyncBlockedCIDRs(rows []models.BlockedCIDR, bridgeIface string) error {
+	if bridgeIface == "" {
+		return fmt.Errorf("LXC bridge 名称为空，无法生成手动封锁规则")
 	}
 
-	if err := replaceSetElements(blockedSet4, v4); err != nil {
-		return err
+	var rules strings.Builder
+	valid := 0
+	for _, row := range rows {
+		cidr := strings.TrimSpace(row.CIDR)
+		ip, _, err := net.ParseCIDR(cidr)
+		if err != nil {
+			ip = net.ParseIP(cidr)
+		}
+		if ip == nil {
+			logger.Warn("防火墙: 忽略无效的手动封锁 CIDR: %s", cidr)
+			continue
+		}
+		valid++
+
+		family := "ip"
+		if ip.To4() == nil {
+			family = "ip6"
+		}
+
+		direction := strings.ToLower(strings.TrimSpace(row.Direction))
+		if direction == "" {
+			direction = "inbound"
+		}
+		protocol := strings.ToLower(strings.TrimSpace(row.Protocol))
+		if protocol == "" {
+			protocol = "both"
+		}
+		portsAll := row.Ports == "" || strings.EqualFold(strings.TrimSpace(row.Ports), "all")
+		portExpr := strings.ReplaceAll(row.Ports, ",", ", ")
+
+		var dirs []string
+		switch direction {
+		case "inbound", "outbound":
+			dirs = []string{direction}
+		case "both":
+			dirs = []string{"inbound", "outbound"}
+		default:
+			dirs = []string{"inbound"}
+		}
+
+		for _, dir := range dirs {
+			ifaceMatch := "oifname"
+			addrMatch := "saddr"
+			if dir == "outbound" {
+				ifaceMatch = "iifname"
+				addrMatch = "daddr"
+			}
+
+			var protos []string
+			if protocol == "tcp" || protocol == "udp" {
+				protos = []string{protocol}
+			} else if portsAll {
+				protos = []string{""}
+			} else {
+				// 指定端口且协议为 both：分别生成 tcp/udp
+				protos = []string{"tcp", "udp"}
+			}
+
+			for _, proto := range protos {
+				rules.WriteString("add rule inet ")
+				rules.WriteString(filterTable)
+				rules.WriteString(" ")
+				rules.WriteString(blockedChain)
+				rules.WriteString(" ")
+				rules.WriteString(ifaceMatch)
+				rules.WriteString(" ")
+				rules.WriteString(bridgeIface)
+				rules.WriteString(" ")
+				rules.WriteString(family)
+				rules.WriteString(" ")
+				rules.WriteString(addrMatch)
+				rules.WriteString(" ")
+				rules.WriteString(cidr)
+				rules.WriteString(" ")
+				if proto != "" {
+					rules.WriteString(proto)
+					rules.WriteString(" ")
+				}
+				if !portsAll {
+					rules.WriteString("dport { ")
+					rules.WriteString(portExpr)
+					rules.WriteString(" } ")
+				}
+				rules.WriteString("drop\n")
+			}
+		}
 	}
-	if err := replaceSetElements(blockedSet6, v6); err != nil {
-		return err
+
+	if len(rows) > 0 && valid == 0 {
+		return fmt.Errorf("手动封锁名单无有效 CIDR，已保留原规则")
 	}
-	logger.Info("防火墙: 已同步封锁名单 (IPv4: %d, IPv6: %d)", len(v4), len(v6))
+
+	var script strings.Builder
+	script.WriteString("flush chain inet ")
+	script.WriteString(filterTable)
+	script.WriteString(" ")
+	script.WriteString(blockedChain)
+	script.WriteString("\n")
+	script.WriteString(rules.String())
+
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script.String())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 同步手动封锁规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	logger.Info("防火墙: 已同步手动封锁规则 (%d 条 CIDR)", valid)
 	return nil
 }
 
