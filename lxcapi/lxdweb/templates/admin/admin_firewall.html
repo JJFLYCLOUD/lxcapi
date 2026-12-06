@@ -182,6 +182,7 @@
                         <div>
                             <div class="text-xs font-medium text-gray-600 mb-1">IPv4 源 URL</div>
                             <div class="text-xs text-gray-400 mb-1.5 break-all" id="chnV4Current">—</div>
+                            <div class="text-xs text-gray-500 mb-1.5" id="chnV4Updated">文件更新时间：—</div>
                             <input type="text" id="chnV4Url" placeholder="留空使用默认"
                                 class="input input-bordered input-xs w-full">
                         </div>
@@ -189,6 +190,7 @@
                         <div>
                             <div class="text-xs font-medium text-gray-600 mb-1">IPv6 源 URL</div>
                             <div class="text-xs text-gray-400 mb-1.5 break-all" id="chnV6Current">—</div>
+                            <div class="text-xs text-gray-500 mb-1.5" id="chnV6Updated">文件更新时间：—</div>
                             <input type="text" id="chnV6Url" placeholder="留空使用默认"
                                 class="input input-bordered input-xs w-full">
                         </div>
@@ -777,9 +779,15 @@ $('#domainRouteForm').on('submit', function(e) {
 });
 
 // ───────────────────── ⑤ CNIP 更新 ─────────────────────
+let chnV4UpdatedAt = null;
+let chnV6UpdatedAt = null;
+let chnPollTimer = null;
+
 function updateChnRoutes() {
     const v4url = $('#chnV4Url').val().trim();
     const v6url = $('#chnV6Url').val().trim();
+    const prevV4 = chnV4UpdatedAt;
+    const prevV6 = chnV6UpdatedAt;
     $('#chnroutesStatus').text('更新中…');
     $.ajax({
         url: '/api/admin/firewall/chnroutes/update',
@@ -789,9 +797,10 @@ function updateChnRoutes() {
         success: function(res) {
             if (res.code === 200) {
                 toast('success', 'CNIP 更新已在后台启动');
-                $('#chnroutesStatus').text('已触发');
+                $('#chnroutesStatus').text('更新中…');
                 // Reload current URLs to reflect any saved custom source
                 loadChnCurrentURLs();
+                startChnPolling(prevV4, prevV6);
             } else {
                 toast('error', res.message || 'CNIP 更新失败');
                 $('#chnroutesStatus').text('');
@@ -804,6 +813,54 @@ function updateChnRoutes() {
     });
 }
 
+// 文件下载在后台进行，轮询文件修改时间直到发生变化（最多约 2 分钟）。
+function startChnPolling(prevV4, prevV6) {
+    if (chnPollTimer) {
+        clearInterval(chnPollTimer);
+        chnPollTimer = null;
+    }
+    let tries = 0;
+    chnPollTimer = setInterval(function() {
+        tries++;
+        $.get('/api/admin/firewall/chnroutes/current-urls', function(res) {
+            if (res.code !== 200 || !res.data) return;
+            renderChnInfo(res.data);
+            let changed;
+            if (!prevV4 && !prevV6) {
+                // 更新前两个文件都不存在：两族文件都出现即视为完成
+                changed = !!(res.data.v4_updated_at && res.data.v6_updated_at);
+            } else {
+                changed =
+                    (prevV4 && res.data.v4_updated_at && res.data.v4_updated_at !== prevV4) ||
+                    (prevV6 && res.data.v6_updated_at && res.data.v6_updated_at !== prevV6);
+            }
+            if (changed) {
+                clearInterval(chnPollTimer);
+                chnPollTimer = null;
+                $('#chnroutesStatus').text('更新完成');
+            } else if (tries >= 40) {
+                clearInterval(chnPollTimer);
+                chnPollTimer = null;
+                $('#chnroutesStatus').text('更新超时，请刷新查看');
+            }
+        });
+    }, 3000);
+}
+
+function formatChnTime(value) {
+    if (!value) return '文件更新时间：尚未下载';
+    const d = new Date(value);
+    if (isNaN(d.getTime())) return '文件更新时间：—';
+    return '文件更新时间：' + d.toLocaleString('zh-CN');
+}
+
+function renderChnInfo(data) {
+    chnV4UpdatedAt = data.v4_updated_at || null;
+    chnV6UpdatedAt = data.v6_updated_at || null;
+    $('#chnV4Updated').text(formatChnTime(chnV4UpdatedAt));
+    $('#chnV6Updated').text(formatChnTime(chnV6UpdatedAt));
+}
+
 function loadChnCurrentURLs() {
     $.get('/api/admin/firewall/chnroutes/current-urls', function(res) {
         if (res.code === 200 && res.data) {
@@ -811,6 +868,7 @@ function loadChnCurrentURLs() {
             var v6 = res.data.v6_url || 'https://gaoyifan.github.io/china-operator-ip/china6.txt（默认）';
             $('#chnV4Current').text(v4);
             $('#chnV6Current').text(v6);
+            renderChnInfo(res.data);
         }
     });
 }

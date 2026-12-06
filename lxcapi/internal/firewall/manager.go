@@ -139,13 +139,18 @@ func (m *Manager) startRuntime() error {
 	m.rulesMu.Unlock()
 
 	// 2. 后台加载 CNIP 集合，避免几千条 nft 写入阻塞启动流程。
-	//    启动完成后集合会异步填充，规则引用空集合期间不命中任何流量。
+	//    两个缓存文件都存在时直接使用，不再联网；任一缺失才下载两族。
 	go func() {
-		if err := m.syncCNIPFromCache(); err != nil {
-			logger.Warn("防火墙: CNIP 缓存加载失败，尝试后台下载: %v", err)
-			if err := m.UpdateCNIPSet("", ""); err != nil {
-				logger.Warn("防火墙: CNIP 集合后台下载失败: %v", err)
-			}
+		v4Loaded, v6Loaded, err := m.syncCNIPFromCache()
+		if err != nil {
+			logger.Warn("防火墙: CNIP 缓存加载失败: %v", err)
+		}
+		if v4Loaded && v6Loaded {
+			return
+		}
+		logger.Info("防火墙: CNIP 缓存不完整 (v4=%v, v6=%v)，开始下载两族数据", v4Loaded, v6Loaded)
+		if err := m.UpdateCNIPSet("", ""); err != nil {
+			logger.Warn("防火墙: CNIP 集合后台下载失败: %v", err)
 		}
 	}()
 
@@ -521,8 +526,8 @@ const (
 	blockedPortsSet = "blocked_ports"
 	DefaultChnV4URL = "https://gaoyifan.github.io/china-operator-ip/china.txt"
 	DefaultChnV6URL = "https://gaoyifan.github.io/china-operator-ip/china6.txt"
-	chnCachePathV4  = "data/chnroutes_v4.txt"
-	chnCachePathV6  = "data/chnroutes_v6.txt"
+	chnCachePathV4  = "data/cnip_v4.txt"
+	chnCachePathV6  = "data/cnip_v6.txt"
 )
 
 // InitCNIPSets 创建中国 IP 集合（cnip4/cnip6，interval 支持 CIDR）。
@@ -866,40 +871,63 @@ func parseCIDRLines(data []byte) []string {
 	return out
 }
 
-// syncCNIPFromCache loads CNIP data from local cache files (no network call).
-// 各地址族独立替换；任一文件缺失/为空不影响另一族。
-func (m *Manager) syncCNIPFromCache() error {
+// syncCNIPFromCache 从 data/cnip_v4.txt 与 data/cnip_v6.txt 加载 CNIP。
+// 只有两个文件都存在且各自包含有效条目时才会写入 nftables 并返回 true,true；
+// 任一文件缺失或为空则返回加载状态与错误，由调用方重新下载两族数据。
+func (m *Manager) syncCNIPFromCache() (v4Loaded, v6Loaded bool, err error) {
 	m.cnipMu.Lock()
 	defer m.cnipMu.Unlock()
 
-	var v4, v6 []string
-	readOK := false
-	if data, err := os.ReadFile(chnCachePathV4); err == nil {
-		readOK = true
-		ev4, ev6, _ := splitValidBlockEntries(parseCIDRLines(data))
-		v4 = append(v4, ev4...)
-		v6 = append(v6, ev6...)
+	v4Data, err4 := os.ReadFile(chnCachePathV4)
+	v6Data, err6 := os.ReadFile(chnCachePathV6)
+	if err4 != nil || err6 != nil {
+		return false, false, fmt.Errorf("缓存文件不完整 (v4: %v, v6: %v)", err4, err6)
 	}
-	if data, err := os.ReadFile(chnCachePathV6); err == nil {
-		readOK = true
-		ev4, ev6, _ := splitValidBlockEntries(parseCIDRLines(data))
-		v4 = append(v4, ev4...)
-		v6 = append(v6, ev6...)
+
+	ev4, ev6, _ := splitValidBlockEntries(parseCIDRLines(v4Data))
+	fv4, fv6, _ := splitValidBlockEntries(parseCIDRLines(v6Data))
+	v4 := append(ev4, fv4...)
+	v6 := append(ev6, fv6...)
+
+	if len(v4) == 0 || len(v6) == 0 {
+		return len(v4) > 0, len(v6) > 0, fmt.Errorf(
+			"缓存内容不完整 (IPv4: %d, IPv6: %d)", len(v4), len(v6))
 	}
-	if !readOK {
-		return fmt.Errorf("无 chnroutes2 缓存文件")
-	}
-	if len(v4) == 0 && len(v6) == 0 {
-		return fmt.Errorf("缓存文件内容为空")
-	}
+
 	all := make([]string, 0, len(v4)+len(v6))
 	all = append(all, v4...)
 	all = append(all, v6...)
 	if err := SyncCNIPSet(all); err != nil {
-		return err
+		return false, false, err
 	}
 	logger.OK("防火墙: 已从缓存加载 CNIP 集合 (IPv4: %d, IPv6: %d)", len(v4), len(v6))
-	return nil
+	return true, true, nil
+}
+
+// CNIPCacheInfo 描述本地 CNIP 缓存文件的状态。
+type CNIPCacheInfo struct {
+	V4Path      string     `json:"v4_path"`
+	V6Path      string     `json:"v6_path"`
+	V4Exists    bool       `json:"v4_exists"`
+	V6Exists    bool       `json:"v6_exists"`
+	V4UpdatedAt *time.Time `json:"v4_updated_at,omitempty"`
+	V6UpdatedAt *time.Time `json:"v6_updated_at,omitempty"`
+}
+
+// GetCNIPCacheInfo 返回 CNIP 缓存文件是否存在及其修改时间。
+func (m *Manager) GetCNIPCacheInfo() CNIPCacheInfo {
+	info := CNIPCacheInfo{V4Path: chnCachePathV4, V6Path: chnCachePathV6}
+	if st, err := os.Stat(chnCachePathV4); err == nil {
+		info.V4Exists = true
+		t := st.ModTime()
+		info.V4UpdatedAt = &t
+	}
+	if st, err := os.Stat(chnCachePathV6); err == nil {
+		info.V6Exists = true
+		t := st.ModTime()
+		info.V6UpdatedAt = &t
+	}
+	return info
 }
 
 const chnURLsPath = "data/chnroutes_urls.json"

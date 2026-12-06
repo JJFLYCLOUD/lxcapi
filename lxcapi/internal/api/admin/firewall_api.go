@@ -353,7 +353,15 @@ func GetChnCurrentURLs(c *gin.Context) {
 		return
 	}
 	v4, v6 := fw.GetChnURLs()
-	response.Success(c, gin.H{"v4_url": v4, "v6_url": v6})
+	info := fw.GetCNIPCacheInfo()
+	response.Success(c, gin.H{
+		"v4_url":        v4,
+		"v6_url":        v6,
+		"v4_exists":     info.V4Exists,
+		"v6_exists":     info.V6Exists,
+		"v4_updated_at": info.V4UpdatedAt,
+		"v6_updated_at": info.V6UpdatedAt,
+	})
 }
 
 // UpdateChnRoutes POST /api/admin/firewall/chnroutes/update
