@@ -391,14 +391,12 @@ func GetBlockedPorts(c *gin.Context) {
 	type portEntry struct {
 		Port          int    `json:"port"`
 		ContainerName string `json:"container_name"`
-		ExpiresAt     string `json:"expires_at"`
 	}
 	entries := make([]portEntry, 0, len(ports))
-	for port, exp := range ports {
+	for port := range ports {
 		entries = append(entries, portEntry{
 			Port:          port,
 			ContainerName: containers[port],
-			ExpiresAt:     exp.UTC().Format("2006-01-02T15:04:05Z"),
 		})
 	}
 	response.Success(c, entries)
