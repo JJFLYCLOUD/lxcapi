@@ -122,8 +122,13 @@ func PutFirewallSettings(c *gin.Context) {
 
 // ListDomainRoutes GET /api/admin/firewall/domain-routes
 func ListDomainRoutes(c *gin.Context) {
-	var routes []models.DomainRoute
-	if err := db.DB.Order("priority asc, id asc").Find(&routes).Error; err != nil {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Success(c, []models.DomainRoute{})
+		return
+	}
+	routes, err := fw.GetDomainRoutes()
+	if err != nil {
 		response.Error(c, http.StatusInternalServerError, "查询失败: "+err.Error())
 		return
 	}
@@ -156,12 +161,17 @@ func CreateDomainRoute(c *gin.Context) {
 	if req.Priority != nil {
 		priority = *req.Priority
 	}
-	taken, err := domainRoutePriorityTaken(priority, 0)
-	if err != nil {
-		response.Error(c, http.StatusInternalServerError, "检查优先级失败: "+err.Error())
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
 		return
 	}
-	if taken {
+	routes, err := fw.GetDomainRoutes()
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "读取路由失败: "+err.Error())
+		return
+	}
+	if domainRoutePriorityTaken(routes, priority, 0) {
 		response.Error(c, http.StatusBadRequest, fmt.Sprintf("优先级 %d 已被其他规则使用，请选择未占用的优先级", priority))
 		return
 	}
@@ -180,6 +190,7 @@ func CreateDomainRoute(c *gin.Context) {
 		return
 	}
 	dr := models.DomainRoute{
+		ID:          nextDomainRouteID(routes),
 		Name:        req.Name,
 		Domains:     domainsJSON,
 		HijackCIDRs: hijackJSON,
@@ -189,13 +200,12 @@ func CreateDomainRoute(c *gin.Context) {
 		Priority:    priority,
 		Enabled:     enabled,
 	}
-	if err := db.DB.Create(&dr).Error; err != nil {
+	routes = append(routes, dr)
+	if err := fw.SaveDomainRoutes(routes); err != nil {
 		response.Error(c, http.StatusInternalServerError, "创建失败: "+err.Error())
 		return
 	}
-	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadEgressRoutes()
-	}
+	fw.ReloadEgressRoutes()
 	response.Success(c, dr)
 }
 
@@ -206,11 +216,29 @@ func UpdateDomainRoute(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "无效 ID")
 		return
 	}
-	var dr models.DomainRoute
-	if err := db.DB.First(&dr, id).Error; err != nil {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	routes, err := fw.GetDomainRoutes()
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "读取路由失败: "+err.Error())
+		return
+	}
+	idx := -1
+	for i := range routes {
+		if routes[i].ID == uint(id) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
 		response.Error(c, http.StatusNotFound, "路由不存在")
 		return
 	}
+	dr := &routes[idx]
+
 	var req struct {
 		Name        *string `json:"name"`
 		Domains     *string `json:"domains"`
@@ -254,12 +282,7 @@ func UpdateDomainRoute(c *gin.Context) {
 		dr.Interface = *req.Interface
 	}
 	if req.Priority != nil {
-		taken, qerr := domainRoutePriorityTaken(*req.Priority, dr.ID)
-		if qerr != nil {
-			response.Error(c, http.StatusInternalServerError, "检查优先级失败: "+qerr.Error())
-			return
-		}
-		if taken {
+		if domainRoutePriorityTaken(routes, *req.Priority, dr.ID) {
 			response.Error(c, http.StatusBadRequest, fmt.Sprintf("优先级 %d 已被其他规则使用，请选择未占用的优先级", *req.Priority))
 			return
 		}
@@ -268,14 +291,12 @@ func UpdateDomainRoute(c *gin.Context) {
 	if req.Enabled != nil {
 		dr.Enabled = *req.Enabled
 	}
-	if err := db.DB.Save(&dr).Error; err != nil {
+	if err := fw.SaveDomainRoutes(routes); err != nil {
 		response.Error(c, http.StatusInternalServerError, "更新失败: "+err.Error())
 		return
 	}
-	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadEgressRoutes()
-	}
-	response.Success(c, dr)
+	fw.ReloadEgressRoutes()
+	response.Success(c, *dr)
 }
 
 // DeleteDomainRoute DELETE /api/admin/firewall/domain-routes/:id
@@ -285,13 +306,27 @@ func DeleteDomainRoute(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "无效 ID")
 		return
 	}
-	if err := db.DB.Delete(&models.DomainRoute{}, id).Error; err != nil {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	routes, err := fw.GetDomainRoutes()
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "读取路由失败: "+err.Error())
+		return
+	}
+	out := routes[:0]
+	for _, r := range routes {
+		if r.ID != uint(id) {
+			out = append(out, r)
+		}
+	}
+	if err := fw.SaveDomainRoutes(out); err != nil {
 		response.Error(c, http.StatusInternalServerError, "删除失败: "+err.Error())
 		return
 	}
-	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadEgressRoutes()
-	}
+	fw.ReloadEgressRoutes()
 	response.Success(c, nil)
 }
 
@@ -299,8 +334,13 @@ func DeleteDomainRoute(c *gin.Context) {
 
 // ListBlockedCIDRs GET /api/admin/firewall/blocked-cidrs
 func ListBlockedCIDRs(c *gin.Context) {
-	var rows []models.BlockedCIDR
-	if err := db.DB.Order("id asc").Find(&rows).Error; err != nil {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Success(c, []models.BlockedCIDR{})
+		return
+	}
+	rows, err := fw.GetBlockedCIDRs()
+	if err != nil {
 		response.Error(c, http.StatusInternalServerError, "查询失败: "+err.Error())
 		return
 	}
@@ -328,18 +368,28 @@ func CreateBlockedCIDR(c *gin.Context) {
 			return
 		}
 	}
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	rows, err := fw.GetBlockedCIDRs()
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "读取封锁名单失败: "+err.Error())
+		return
+	}
 	row := models.BlockedCIDR{
+		ID:      nextBlockedCIDRID(rows),
 		CIDR:    cidr,
 		Source:  req.Source,
 		Comment: req.Comment,
 	}
-	if err := db.DB.Create(&row).Error; err != nil {
+	rows = append(rows, row)
+	if err := fw.SaveBlockedCIDRs(rows); err != nil {
 		response.Error(c, http.StatusInternalServerError, "创建失败: "+err.Error())
 		return
 	}
-	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadBlockedCIDRs()
-	}
+	fw.ReloadBlockedCIDRs()
 	response.Success(c, row)
 }
 
@@ -350,13 +400,27 @@ func DeleteBlockedCIDR(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "无效 ID")
 		return
 	}
-	if err := db.DB.Delete(&models.BlockedCIDR{}, id).Error; err != nil {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	rows, err := fw.GetBlockedCIDRs()
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "读取封锁名单失败: "+err.Error())
+		return
+	}
+	out := rows[:0]
+	for _, r := range rows {
+		if r.ID != uint(id) {
+			out = append(out, r)
+		}
+	}
+	if err := fw.SaveBlockedCIDRs(out); err != nil {
 		response.Error(c, http.StatusInternalServerError, "删除失败: "+err.Error())
 		return
 	}
-	if fw := firewall.GlobalManager; fw != nil {
-		fw.ReloadBlockedCIDRs()
-	}
+	fw.ReloadBlockedCIDRs()
 	response.Success(c, nil)
 }
 
@@ -465,18 +529,18 @@ func blockedPortContainerNames(ports map[int]time.Time) map[int]string {
 }
 
 // GetDNSBlacklist GET /api/admin/firewall/dns-blacklist
-// 实时读取本地 DNS 黑名单文件。
+// 从单行配置中读取 DNS 黑名单。
 func GetDNSBlacklist(c *gin.Context) {
-	domains, err := firewall.LoadDNSBlacklist()
-	if err != nil {
-		response.Error(c, http.StatusInternalServerError, "读取失败: "+err.Error())
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Success(c, gin.H{"domains": ""})
 		return
 	}
-	response.Success(c, gin.H{"domains": strings.Join(domains, "\n")})
+	response.Success(c, gin.H{"domains": fw.GetDNSBlacklist()})
 }
 
 // PutDNSBlacklist PUT /api/admin/firewall/dns-blacklist
-// 保存到本地文件并写入 Incus raw.dnsmasq，不主动重载 dnsmasq。
+// 保存到数据库单行配置，并写入 Incus raw.dnsmasq；不主动重载 dnsmasq。
 func PutDNSBlacklist(c *gin.Context) {
 	var req struct {
 		Domains string `json:"domains"`
@@ -485,7 +549,12 @@ func PutDNSBlacklist(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
 		return
 	}
-	domains, err := firewall.SaveDNSBlacklist(req.Domains)
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	domains, err := fw.SaveDNSBlacklist(req.Domains)
 	if err != nil {
 		response.Error(c, http.StatusInternalServerError, err.Error())
 		return
@@ -529,14 +598,34 @@ func normalizeHijackCIDRs(raw string) (string, error) {
 
 // domainRoutePriorityTaken 检查给定优先级是否已被其他域名路由占用。
 // excludeID > 0 时排除自身（更新场景）。
-func domainRoutePriorityTaken(priority int, excludeID uint) (bool, error) {
-	q := db.DB.Model(&models.DomainRoute{}).Where("priority = ?", priority)
-	if excludeID > 0 {
-		q = q.Where("id <> ?", excludeID)
+func domainRoutePriorityTaken(routes []models.DomainRoute, priority int, excludeID uint) bool {
+	for _, r := range routes {
+		if r.ID == excludeID {
+			continue
+		}
+		if r.Priority == priority {
+			return true
+		}
 	}
-	var count int64
-	if err := q.Count(&count).Error; err != nil {
-		return false, err
+	return false
+}
+
+func nextDomainRouteID(routes []models.DomainRoute) uint {
+	var maxID uint
+	for _, r := range routes {
+		if r.ID > maxID {
+			maxID = r.ID
+		}
 	}
-	return count > 0, nil
+	return maxID + 1
+}
+
+func nextBlockedCIDRID(rows []models.BlockedCIDR) uint {
+	var maxID uint
+	for _, r := range rows {
+		if r.ID > maxID {
+			maxID = r.ID
+		}
+	}
+	return maxID + 1
 }

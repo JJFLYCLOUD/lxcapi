@@ -75,8 +75,6 @@ func Init() error {
 		&models.IPPoolSettings{},
 		&models.AccessToken{},
 		&models.IPv6NeighborConfig{},
-		&models.DomainRoute{},
-		&models.BlockedCIDR{},
 	}
 	if DB.Dialector.Name() != "sqlite" {
 		// 非 SQLite 驱动没有上述解析缺陷，仍交给 AutoMigrate。
@@ -89,6 +87,8 @@ func Init() error {
 		return err
 	}
 
+	// 单行 JSON 配置列在旧库中可能为 NULL，统一初始化为空值。
+	migrateFirewallJSONDefaults()
 	// 旧的 enable_process_block 单开关迁移为 IPv4/IPv6 独立开关。
 	migrateProcessBlockFamily()
 	// 一次性调整历史默认值（FET 封锁时长 2 分钟 → 60 分钟）。
@@ -96,6 +96,27 @@ func Init() error {
 	migrateLockedToTrafficOver()
 	dropLegacyColumns()
 	return nil
+}
+
+// migrateFirewallJSONDefaults 将新增的单行 JSON 列中的 NULL 初始化为空值，
+// 避免 GORM 扫描 NULL 到 string 失败。幂等。
+func migrateFirewallJSONDefaults() {
+	if !DB.Migrator().HasTable(&models.FirewallSettings{}) {
+		return
+	}
+	updates := []string{
+		"UPDATE firewall_settings SET domain_routes_json = '[]' WHERE domain_routes_json IS NULL OR domain_routes_json = ''",
+		"UPDATE firewall_settings SET blocked_cidrs_json = '[]' WHERE blocked_cidrs_json IS NULL OR blocked_cidrs_json = ''",
+		"UPDATE firewall_settings SET dns_blacklist = '' WHERE dns_blacklist IS NULL",
+		"UPDATE firewall_settings SET cnip_v4_url = '' WHERE cnip_v4_url IS NULL",
+		"UPDATE firewall_settings SET cnip_v6_url = '' WHERE cnip_v6_url IS NULL",
+	}
+	for _, q := range updates {
+		if err := DB.Exec(q).Error; err != nil {
+			fmt.Printf("初始化防火墙 JSON 配置列失败: %v\n", err)
+			return
+		}
+	}
 }
 
 // migrateProcessBlockFamily 把旧的单开关 enable_process_block 迁移为
@@ -304,6 +325,8 @@ func ensureFirewallSettings() {
 			}
 		}
 	}
+
+	migrateFirewallJSONDefaults()
 
 	// process_scan_interval 若定义与模型不一致（无默认值/默认值非 60/可空），
 	// 重建该列以匹配 integer NOT NULL DEFAULT 60。

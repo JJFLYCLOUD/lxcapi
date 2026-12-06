@@ -219,7 +219,7 @@
                     </div>
                 </div>
                 <div class="text-xs text-gray-400 mb-2">
-                    每行一个域名；通过 Incus dnsmasq 的 address=/domain/# 返回 0.0.0.0/::。保存只写入 Incus 配置，不自动重载 dnsmasq。
+                    每行一个域名；保存到数据库并写入 Incus dnsmasq 的 address=/domain/#（0.0.0.0/::），不自动重载 dnsmasq。
                 </div>
                 <textarea id="dnsBlacklistInput" class="textarea textarea-bordered w-full h-24 text-xs font-mono"
                     placeholder="example.com&#10;ads.example.com"></textarea>

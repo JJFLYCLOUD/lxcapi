@@ -3,7 +3,6 @@ package firewall
 import (
 	"context"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -14,49 +13,11 @@ import (
 )
 
 const (
-	dnsBlacklistPath = "data/dns_blacklist.txt"
-	dnsBlockBegin    = "# BEGIN lxcapi dns blacklist"
-	dnsBlockEnd      = "# END lxcapi dns blacklist"
+	dnsBlockBegin = "# BEGIN lxcapi dns blacklist"
+	dnsBlockEnd   = "# END lxcapi dns blacklist"
 )
 
 var dnsDomainPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
-
-// LoadDNSBlacklist 实时读取本地 DNS 黑名单文件（每行一个域名）。
-func LoadDNSBlacklist() ([]string, error) {
-	data, err := os.ReadFile(dnsBlacklistPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return parseDNSDomains(string(data))
-}
-
-// SaveDNSBlacklist 保存黑名单到本地文件，并写入 Incus 网络的 raw.dnsmasq。
-// 只写配置，不主动重载 dnsmasq。
-func SaveDNSBlacklist(raw string) ([]string, error) {
-	domains, err := parseDNSDomains(raw)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := os.MkdirAll("data", 0o750); err != nil {
-		return nil, fmt.Errorf("创建 data 目录失败: %w", err)
-	}
-	content := ""
-	if len(domains) > 0 {
-		content = strings.Join(domains, "\n") + "\n"
-	}
-	if err := os.WriteFile(dnsBlacklistPath, []byte(content), 0o640); err != nil {
-		return nil, fmt.Errorf("保存 DNS 黑名单文件失败: %w", err)
-	}
-
-	if err := ApplyDNSBlacklist(domains); err != nil {
-		return domains, fmt.Errorf("黑名单已保存到文件，但写入 Incus 配置失败: %w", err)
-	}
-	return domains, nil
-}
 
 // ApplyDNSBlacklist 将域名列表合并进 Incus bridge 的 raw.dnsmasq 配置。
 // 使用 address=/domain/# 返回 0.0.0.0/::，覆盖域名及子域名。

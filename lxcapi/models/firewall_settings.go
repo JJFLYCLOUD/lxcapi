@@ -16,5 +16,11 @@ type FirewallSettings struct {
 	EnableProcessBlockV6 bool   `gorm:"not null;default:false" json:"enable_process_block_v6"`                                               // 进程检测：封锁容器的中国 IPv6 访问
 	BlockProcessNames    string `gorm:"size:500;default:'xrayr|v2bx|v2node|soga|heka|board-node|arinode|oxrift'" json:"block_process_names"` // 竖线分隔的进程名列表（包含匹配，不区分大小写）
 	ProcessScanInterval  int    `gorm:"not null;default:60" json:"process_scan_interval"`                                                    // 进程检测扫描间隔（秒），默认 60
-	SettingsVersion      int    `gorm:"not null;default:0" json:"-"`                                                                         // 内部迁移标记
+	// 以下为单行 JSON 配置：域名路由、永久封锁 CIDR、DNS 黑名单、CNIP 源 URL。
+	DomainRoutesJSON string `gorm:"type:text" json:"-"`
+	BlockedCIDRsJSON string `gorm:"type:text" json:"-"`
+	DNSBlacklist     string `gorm:"type:text" json:"-"`
+	CNIPV4URL        string `gorm:"type:text" json:"-"`
+	CNIPV6URL        string `gorm:"type:text" json:"-"`
+	SettingsVersion  int    `gorm:"not null;default:0" json:"-"` // 内部迁移标记
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,9 @@ type Manager struct {
 	// cnipMu 串行化 CNIP 集合更新（启动缓存加载与手动更新可能并发）。
 	cnipMu sync.Mutex
 
+	// configMu 串行化单行 JSON 配置的读取-修改-写回。
+	configMu sync.Mutex
+
 	// rulesMu 串行化所有 nftables 变更（规则重建、集合同步、FET 暂停/恢复），
 	// 避免并发 flush/add 交错造成规则重复或丢失。
 	rulesMu sync.Mutex
@@ -70,22 +74,29 @@ var GlobalManager *Manager
 // 不再依赖 config.yaml。总开关（settings.Enable）决定是否启动 nftables/NFQUEUE 运行时。
 // 管理器实例始终创建，以便管理面板在防火墙停用时也能读写设置。
 func InitManager() error {
-	// Custom CNIP source URLs previously saved via the admin panel.
-	chnV4URL, chnV6URL, _ := loadChnURLs()
+	// 先加载（或创建默认）设置行
+	var s models.FirewallSettings
+	if err := db.DB.First(&s).Error; err != nil {
+		s = models.FirewallSettings{
+			ID:                  1,
+			FETBlockMinutes:     60,
+			ProcessScanInterval: 60,
+			DomainRoutesJSON:    "[]",
+			BlockedCIDRsJSON:    "[]",
+			SettingsVersion:     1,
+		}
+		if err := db.DB.Create(&s).Error; err != nil {
+			return fmt.Errorf("防火墙设置初始化失败: %w", err)
+		}
+	}
+
+	chnV4URL := s.CNIPV4URL
+	chnV6URL := s.CNIPV6URL
 	if chnV4URL == "" {
 		chnV4URL = DefaultChnV4URL
 	}
 	if chnV6URL == "" {
 		chnV6URL = DefaultChnV6URL
-	}
-
-	// 先加载（或创建默认）设置行
-	var s models.FirewallSettings
-	if err := db.DB.First(&s).Error; err != nil {
-		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 60, ProcessScanInterval: 60, SettingsVersion: 1}
-		if err := db.DB.Create(&s).Error; err != nil {
-			return fmt.Errorf("防火墙设置初始化失败: %w", err)
-		}
 	}
 
 	m := &Manager{
@@ -423,6 +434,21 @@ func (m *Manager) SyncPortsFromMappings() error {
 // ApplySettings 保存新设置、热更新引擎 flag 及 NFQUEUE 规则。
 // 若 Enable 状态发生变化，同步启动或停止运行时。
 func (m *Manager) ApplySettings(s models.FirewallSettings) error {
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
+
+	// 保留由独立接口维护的 JSON/文件类配置，避免并发保存时被旧快照覆盖。
+	m.mu.RLock()
+	current := m.settings
+	m.mu.RUnlock()
+	s.DomainRoutesJSON = current.DomainRoutesJSON
+	s.BlockedCIDRsJSON = current.BlockedCIDRsJSON
+	s.DNSBlacklist = current.DNSBlacklist
+	s.CNIPV4URL = current.CNIPV4URL
+	s.CNIPV6URL = current.CNIPV6URL
+	s.SettingsVersion = current.SettingsVersion
+	s.EnableProcessBlock = false
+
 	if s.FETBlockMinutes <= 0 {
 		s.FETBlockMinutes = 60
 	}
@@ -483,14 +509,30 @@ func (m *Manager) fetBlockWindow() time.Duration {
 }
 
 func (m *Manager) reloadEgressRoutes() error {
+	m.mu.RLock()
+	s := m.settings
+	m.mu.RUnlock()
+
 	var dbRoutes []models.DomainRoute
-	if err := db.DB.Where("enabled = ?", true).Order("priority asc, id asc").Find(&dbRoutes).Error; err != nil {
-		return err
+	if strings.TrimSpace(s.DomainRoutesJSON) != "" {
+		if err := json.Unmarshal([]byte(s.DomainRoutesJSON), &dbRoutes); err != nil {
+			return fmt.Errorf("解析域名路由配置失败: %w", err)
+		}
 	}
+
+	sort.SliceStable(dbRoutes, func(i, j int) bool {
+		if dbRoutes[i].Priority != dbRoutes[j].Priority {
+			return dbRoutes[i].Priority < dbRoutes[j].Priority
+		}
+		return dbRoutes[i].ID < dbRoutes[j].ID
+	})
 
 	routes := make([]*egress.Route, 0, len(dbRoutes))
 	var hijackCIDRs []string
 	for _, dr := range dbRoutes {
+		if !dr.Enabled {
+			continue
+		}
 		// 域名列表为空表示「默认路由」，匹配所有未被其他规则命中的流量。
 		domains := models.ParseDomains(dr.Domains)
 		hijackCIDRs = append(hijackCIDRs, models.ParseHijackCIDRs(dr.HijackCIDRs)...)
@@ -668,9 +710,15 @@ func (m *Manager) ReloadBlockedCIDRs() error {
 }
 
 func (m *Manager) reloadBlockedCIDRs() error {
+	m.mu.RLock()
+	raw := m.settings.BlockedCIDRsJSON
+	m.mu.RUnlock()
+
 	var rows []models.BlockedCIDR
-	if err := db.DB.Find(&rows).Error; err != nil {
-		return err
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+			return fmt.Errorf("解析永久封锁 CIDR 配置失败: %w", err)
+		}
 	}
 	cidrs := make([]string, 0, len(rows))
 	for _, r := range rows {
@@ -803,11 +851,7 @@ func (m *Manager) UpdateCNIPSet(v4URL, v6URL string) error {
 
 	// Persist custom sources (only non-default explicit URLs are stored)
 	if v4URL != DefaultChnV4URL || v6URL != DefaultChnV6URL {
-		m.mu.Lock()
-		m.chnV4URL = v4URL
-		m.chnV6URL = v6URL
-		m.mu.Unlock()
-		m.persistChnURLs(v4URL, v6URL)
+		m.updateCNIPURLs(v4URL, v6URL)
 	}
 
 	logger.Info("防火墙: 正在从 chnroutes2 更新 CNIP 集合...")
@@ -933,33 +977,26 @@ func (m *Manager) GetCNIPCacheInfo() CNIPCacheInfo {
 	return info
 }
 
-const chnURLsPath = "data/chnroutes_urls.json"
+// updateCNIPURLs 将自定义 CNIP 源 URL 写入单行配置并更新内存。
+func (m *Manager) updateCNIPURLs(v4URL, v6URL string) {
+	m.configMu.Lock()
+	defer m.configMu.Unlock()
 
-// persistChnURLs saves custom CNIP source URLs to disk so they survive restarts.
-func (m *Manager) persistChnURLs(v4URL, v6URL string) {
-	type stored struct {
-		V4URL string `json:"v4_url"`
-		V6URL string `json:"v6_url"`
-	}
-	data, _ := json.Marshal(stored{V4URL: v4URL, V6URL: v6URL})
-	_ = os.MkdirAll("data", 0750)
-	_ = os.WriteFile(chnURLsPath, data, 0640)
-}
+	m.mu.Lock()
+	m.chnV4URL = v4URL
+	m.chnV6URL = v6URL
+	s := m.settings
+	s.CNIPV4URL = v4URL
+	s.CNIPV6URL = v6URL
+	m.settings = s
+	m.mu.Unlock()
 
-// loadChnURLs reads persisted custom CNIP source URLs.
-func loadChnURLs() (v4URL, v6URL string, ok bool) {
-	data, err := os.ReadFile(chnURLsPath)
-	if err != nil {
-		return "", "", false
+	if err := db.DB.Model(&models.FirewallSettings{}).Where("id = ?", s.ID).Updates(map[string]interface{}{
+		"cnip_v4_url": v4URL,
+		"cnip_v6_url": v6URL,
+	}).Error; err != nil {
+		logger.Warn("防火墙: 保存 CNIP 源 URL 失败: %v", err)
 	}
-	var stored struct {
-		V4URL string `json:"v4_url"`
-		V6URL string `json:"v6_url"`
-	}
-	if err := json.Unmarshal(data, &stored); err != nil {
-		return "", "", false
-	}
-	return stored.V4URL, stored.V6URL, true
 }
 
 // GetChnURLs returns the currently active CNIP source URLs.
