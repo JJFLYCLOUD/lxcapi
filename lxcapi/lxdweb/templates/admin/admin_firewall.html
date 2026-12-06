@@ -103,8 +103,11 @@
                                 <div class="text-sm font-medium text-gray-700">FET 封锁时长（分钟）</div>
                                 <div class="text-xs text-gray-400">FET 命中后封锁中国 IP 访问该端口的持续时间</div>
                             </div>
-                            <input type="number" id="inputBlockMinutes" min="1" max="1440"
-                                class="input input-bordered input-xs w-20 text-center">
+                            <div class="flex items-center gap-2">
+                                <input type="number" id="inputBlockMinutes" min="1" max="1440"
+                                    class="input input-bordered input-xs w-20 text-center">
+                                <button onclick="saveTextSettings()" class="btn btn-xs btn-primary shrink-0">保存</button>
+                            </div>
                         </div>
                         <!-- FET v6 -->
                         <div class="flex items-center justify-between">
@@ -195,14 +198,6 @@
                                 class="input input-bordered input-xs w-full">
                         </div>
                     </div>
-                </div>
-
-                <!-- 保存按钮 -->
-                <div class="border-t border-gray-100 pt-4 flex justify-end">
-                    <button onclick="saveTextSettings()" class="btn btn-sm btn-primary">
-                        <span class="iconify" data-icon="mdi:content-save" data-width="14"></span>
-                        保存设置
-                    </button>
                 </div>
             </div>
 
