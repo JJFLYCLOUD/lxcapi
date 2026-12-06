@@ -530,13 +530,14 @@ const (
 	chnCachePathV6  = "data/cnip_v6.txt"
 )
 
-// InitCNIPSets 创建中国 IP 集合（cnip4/cnip6，interval 支持 CIDR）。
+// InitCNIPSets 创建中国 IP 集合（cnip4/cnip6，interval + auto-merge）。
+// auto-merge 允许数据源中的相邻/重叠 CIDR 自动合并，否则 nft 会报 File exists。
 func InitCNIPSets() error {
 	cmds := [][]string{
 		{"add", "set", "inet", filterTable, cnipSet4,
-			"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "}"},
+			"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "auto-merge", ";", "}"},
 		{"add", "set", "inet", filterTable, cnipSet6,
-			"{", "type", "ipv6_addr", ";", "flags", "interval", ";", "}"},
+			"{", "type", "ipv6_addr", ";", "flags", "interval", ";", "auto-merge", ";", "}"},
 	}
 	for _, args := range cmds {
 		out, err := exec.Command("nft", args...).CombinedOutput()

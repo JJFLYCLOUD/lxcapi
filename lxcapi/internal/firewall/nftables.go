@@ -346,9 +346,9 @@ func FlushProcessBlockSets() {
 func InitBlockedSets() error {
 	cmds := [][]string{
 		{"add", "set", "inet", filterTable, blockedSet4,
-			"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "}"},
+			"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "auto-merge", ";", "}"},
 		{"add", "set", "inet", filterTable, blockedSet6,
-			"{", "type", "ipv6_addr", ";", "flags", "interval", ";", "}"},
+			"{", "type", "ipv6_addr", ";", "flags", "interval", ";", "auto-merge", ";", "}"},
 	}
 	for _, args := range cmds {
 		out, err := exec.Command("nft", args...).CombinedOutput()
