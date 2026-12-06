@@ -515,41 +515,31 @@ func SyncBlockedCIDRs(cidrs []string) error {
 	v4 = compactToRanges(v4)
 	v6 = compactToRanges(v6)
 
-	exec.Command("nft", "flush", "set", "inet", filterTable, blockedSet4).Run()
-	exec.Command("nft", "flush", "set", "inet", filterTable, blockedSet6).Run()
-
-	if err := addSetElements(blockedSet4, v4); err != nil {
+	if err := replaceSetElements(blockedSet4, v4); err != nil {
 		return err
 	}
-	if err := addSetElements(blockedSet6, v6); err != nil {
+	if err := replaceSetElements(blockedSet6, v6); err != nil {
 		return err
 	}
 	logger.Info("防火墙: 已同步封锁名单 (IPv4: %d, IPv6: %d)", len(v4), len(v6))
 	return nil
 }
 
-// addSetElements 批量向 nftables 集合写入元素。
-// 使用单次 `nft -f -`（stdin 脚本）代替逐条 exec，几千条 CNIP 时
-// 子进程数量从 N 降到 1，写入速度提升数十倍。
+// replaceSetElements 在同一个 nft 事务中先清空集合再批量写入元素。
+// 这样 flush 与 add 之间不会留出空窗，也不会被其它写入插入。
+// 使用单次 `nft -f -`（stdin 脚本）代替逐条 exec。
 // 每 chunkSize 条合并为一行，避免单行过长触发 nft 解析限制。
-func addSetElements(setName string, items []string) error {
-	if len(items) == 0 {
-		return nil
-	}
+func replaceSetElements(setName string, items []string) error {
 	const chunkSize = 500
 
-	// 去重，避免集合内重复元素触发 nft "File exists" 导致整批失败
-	seen := make(map[string]struct{}, len(items))
-	uniq := items[:0]
-	for _, it := range items {
-		if _, ok := seen[it]; ok {
-			continue
-		}
-		seen[it] = struct{}{}
-		uniq = append(uniq, it)
-	}
+	uniq := dedupeSetItems(items)
 
 	var script strings.Builder
+	script.WriteString("flush set inet ")
+	script.WriteString(filterTable)
+	script.WriteString(" ")
+	script.WriteString(setName)
+	script.WriteString("\n")
 	for i := 0; i < len(uniq); i += chunkSize {
 		end := i + chunkSize
 		if end > len(uniq) {
@@ -567,9 +557,60 @@ func addSetElements(setName string, items []string) error {
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script.String())
 	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	msg := strings.TrimSpace(string(out))
+	// 数据已经合并为互不重叠区间，正常不应再出现 File exists。
+	// 如果仍出现，回退到逐条写入并忽略已存在元素，保证其余条目能落盘。
+	if strings.Contains(msg, "File exists") {
+		logger.Warn("防火墙: 集合 %s 批量写入出现 File exists，回退逐条写入", setName)
+		return replaceSetElementsOneByOne(setName, uniq)
+	}
+	return fmt.Errorf("nft 批量写入集合失败(%s, %d 条): %v (%s)",
+		setName, len(uniq), err, msg)
+}
+
+func dedupeSetItems(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	uniq := make([]string, 0, len(items))
+	for _, it := range items {
+		if _, ok := seen[it]; ok {
+			continue
+		}
+		seen[it] = struct{}{}
+		uniq = append(uniq, it)
+	}
+	return uniq
+}
+
+func replaceSetElementsOneByOne(setName string, items []string) error {
+	if err := flushSet(setName); err != nil {
+		return err
+	}
+	conflicts := 0
+	for _, el := range items {
+		out, err := exec.Command("nft", "add", "element", "inet", filterTable, setName, "{", el, "}").CombinedOutput()
+		if err != nil {
+			msg := strings.TrimSpace(string(out))
+			if strings.Contains(msg, "File exists") {
+				conflicts++
+				continue
+			}
+			return fmt.Errorf("nft 逐条写入集合失败(%s, 元素 %s): %v (%s)",
+				setName, el, err, msg)
+		}
+	}
+	if conflicts > 0 {
+		logger.Warn("防火墙: 集合 %s 逐条写入忽略 %d 个已存在元素", setName, conflicts)
+	}
+	return nil
+}
+
+func flushSet(setName string) error {
+	out, err := exec.Command("nft", "flush", "set", "inet", filterTable, setName).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("nft 批量添加集合元素失败(%s, %d 条): %v (%s)",
-			setName, len(uniq), err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("清空集合 %s 失败: %v (%s)", setName, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

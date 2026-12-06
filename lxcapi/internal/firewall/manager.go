@@ -631,10 +631,7 @@ func syncCNIPFamily(setName string, items []string) error {
 		m.rulesMu.Lock()
 		defer m.rulesMu.Unlock()
 	}
-	if out, err := exec.Command("nft", "flush", "set", "inet", filterTable, setName).CombinedOutput(); err != nil {
-		return fmt.Errorf("清空 CNIP 集合 %s 失败: %v (%s)", setName, err, strings.TrimSpace(string(out)))
-	}
-	if err := addSetElements(setName, items); err != nil {
+	if err := replaceSetElements(setName, items); err != nil {
 		return err
 	}
 	return nil
