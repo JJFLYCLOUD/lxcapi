@@ -143,6 +143,51 @@ func TestMigrateProcessBlockFamilyKeepsExplicitValues(t *testing.T) {
 	}
 }
 
+func TestMigrateFirewallDefaultsFETBlockMinutes(t *testing.T) {
+	gdb := openTemp(t, oldSchema)
+	DB = gdb
+	ensureFirewallSettings()
+	if err := gdb.Exec("INSERT INTO firewall_settings (id, fet_block_minutes) VALUES (1, 2)").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	migrateFirewallDefaults()
+	migrateFirewallDefaults() // 幂等：版本号已升级
+
+	var s models.FirewallSettings
+	if err := gdb.First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	if s.FETBlockMinutes != 60 {
+		t.Fatalf("FETBlockMinutes = %d, want 60", s.FETBlockMinutes)
+	}
+	if s.SettingsVersion != 1 {
+		t.Fatalf("SettingsVersion = %d, want 1", s.SettingsVersion)
+	}
+}
+
+func TestMigrateFirewallDefaultsKeepsCustomValue(t *testing.T) {
+	gdb := openTemp(t, oldSchema)
+	DB = gdb
+	ensureFirewallSettings()
+	if err := gdb.Exec("INSERT INTO firewall_settings (id, fet_block_minutes) VALUES (1, 30)").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	migrateFirewallDefaults()
+
+	var s models.FirewallSettings
+	if err := gdb.First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	if s.FETBlockMinutes != 30 {
+		t.Fatalf("自定义值被覆盖: FETBlockMinutes = %d, want 30", s.FETBlockMinutes)
+	}
+	if s.SettingsVersion != 1 {
+		t.Fatalf("SettingsVersion = %d, want 1", s.SettingsVersion)
+	}
+}
+
 func TestEnsureFreshTable(t *testing.T) {
 	gdb := openTemp(t, "")
 	DB = gdb

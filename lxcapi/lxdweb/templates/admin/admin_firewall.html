@@ -418,7 +418,7 @@ function loadFirewallSettings() {
         $('#toggleProxyBlock').prop('checked', s.enable_proxy_block);
         $('#toggleProcessBlockV4').prop('checked', s.enable_process_block_v4);
         $('#toggleProcessBlockV6').prop('checked', s.enable_process_block_v6);
-        $('#inputBlockMinutes').val(s.fet_block_minutes || 2);
+        $('#inputBlockMinutes').val(s.fet_block_minutes || 60);
         $('#inputProcessNames').val(s.block_process_names || '');
         $('#inputProcessInterval').val(s.process_scan_interval || 60);
         updateProcessBlockNamesRow();

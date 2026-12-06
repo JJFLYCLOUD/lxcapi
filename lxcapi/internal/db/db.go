@@ -91,6 +91,8 @@ func Init() error {
 
 	// 旧的 enable_process_block 单开关迁移为 IPv4/IPv6 独立开关。
 	migrateProcessBlockFamily()
+	// 一次性调整历史默认值（FET 封锁时长 2 分钟 → 60 分钟）。
+	migrateFirewallDefaults()
 	migrateLockedToTrafficOver()
 	dropLegacyColumns()
 	return nil
@@ -120,6 +122,29 @@ func migrateProcessBlockFamily() {
 	}
 	if err := DB.Model(&models.FirewallSettings{}).Where("id = ?", s.ID).Updates(updates).Error; err != nil {
 		fmt.Printf("迁移进程封锁地址族开关失败: %v\n", err)
+	}
+}
+
+// migrateFirewallDefaults 一次性更新历史默认值。
+// v0 -> v1：FET 封锁时长旧默认 2 分钟改为 60 分钟。
+// 只处理仍是旧默认值 2 的记录，用户显式设置的其他值保持不变。
+func migrateFirewallDefaults() {
+	if !DB.Migrator().HasTable(&models.FirewallSettings{}) {
+		return
+	}
+	var s models.FirewallSettings
+	if err := DB.First(&s).Error; err != nil {
+		return
+	}
+	if s.SettingsVersion >= 1 {
+		return
+	}
+	updates := map[string]interface{}{"settings_version": 1}
+	if s.FETBlockMinutes == 2 {
+		updates["fet_block_minutes"] = 60
+	}
+	if err := DB.Model(&models.FirewallSettings{}).Where("id = ?", s.ID).Updates(updates).Error; err != nil {
+		fmt.Printf("迁移防火墙默认值失败: %v\n", err)
 	}
 }
 

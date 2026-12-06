@@ -82,7 +82,7 @@ func InitManager() error {
 	// 先加载（或创建默认）设置行
 	var s models.FirewallSettings
 	if err := db.DB.First(&s).Error; err != nil {
-		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 2, ProcessScanInterval: 60}
+		s = models.FirewallSettings{ID: 1, FETBlockMinutes: 60, ProcessScanInterval: 60, SettingsVersion: 1}
 		if err := db.DB.Create(&s).Error; err != nil {
 			return fmt.Errorf("防火墙设置初始化失败: %w", err)
 		}
@@ -419,7 +419,7 @@ func (m *Manager) SyncPortsFromMappings() error {
 // 若 Enable 状态发生变化，同步启动或停止运行时。
 func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	if s.FETBlockMinutes <= 0 {
-		s.FETBlockMinutes = 2
+		s.FETBlockMinutes = 60
 	}
 	if s.ProcessScanInterval <= 0 {
 		s.ProcessScanInterval = 60
@@ -472,7 +472,7 @@ func (m *Manager) fetBlockWindow() time.Duration {
 	defer m.mu.RUnlock()
 	minutes := m.settings.FETBlockMinutes
 	if minutes <= 0 {
-		minutes = 2
+		minutes = 60
 	}
 	return time.Duration(minutes) * time.Minute
 }
