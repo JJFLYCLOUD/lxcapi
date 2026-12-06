@@ -470,7 +470,7 @@ func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	if s.ProcessScanInterval <= 0 {
 		s.ProcessScanInterval = 60
 	}
-	if err := db.DB.Save(&s).Error; err != nil {
+	if err := saveSettingsDiff(&s, current); err != nil {
 		return err
 	}
 	wasRunning := m.runningNow()
@@ -995,14 +995,15 @@ func (m *Manager) updateCNIPURLs(v4URL, v6URL string) {
 	defer m.configMu.Unlock()
 
 	m.mu.Lock()
-	s := m.settings
+	prev := m.settings
+	s := prev
 	s.CNIPV4URL = v4URL
 	s.CNIPV6URL = v6URL
 	m.chnV4URL = v4URL
 	m.chnV6URL = v6URL
 	m.mu.Unlock()
 
-	if err := db.DB.Save(&s).Error; err != nil {
+	if err := saveSettingsDiff(&s, prev); err != nil {
 		logger.Warn("防火墙: 保存 CNIP 源 URL 失败: %v", err)
 		return
 	}

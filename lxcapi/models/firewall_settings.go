@@ -96,6 +96,11 @@ func (s *FirewallSettings) BeforeSave(tx *gorm.DB) error {
 	return s.packJSON()
 }
 
+// PackJSON 将扁平字段打包到 JSON 存储字段，供只更新部分列的写入使用。
+func (s *FirewallSettings) PackJSON() error {
+	return s.packJSON()
+}
+
 // AfterFind 将 JSON 列解包到扁平运行时字段。
 func (s *FirewallSettings) AfterFind(tx *gorm.DB) error {
 	return s.unpackJSON()

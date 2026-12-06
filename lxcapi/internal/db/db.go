@@ -58,9 +58,9 @@ func Init() error {
 	// memory_swap 由布尔开关改为 MB 数值，需在 AutoMigrate 前转换旧值。
 	migrateLegacyMemorySwap()
 
-	// firewall_settings 使用独立的建表/补列逻辑，不交给 AutoMigrate。
-	// 原因：该表 block_process_names 的默认值含 "|"，GORM 的 SQLite 迁移器
-	// 会把它误判为引号，导致其后的列在 ALTER 时无法解析。详见 ensureFirewallSettings。
+	// firewall_settings 使用独立的建表逻辑，不交给 AutoMigrate。
+	// 结构不匹配时直接重建表（不迁移旧数据），避免旧表 DDL 解析和逐列 ALTER
+	// 在 SQLite 上的兼容性问题。详见 ensureFirewallSettings。
 	migrateModels := []interface{}{
 		&models.Container{},
 		&models.PortMappingV4{},
@@ -79,9 +79,9 @@ func Init() error {
 	if DB.Dialector.Name() != "sqlite" {
 		// 非 SQLite 驱动没有上述解析缺陷，仍交给 AutoMigrate。
 		migrateModels = append(migrateModels, &models.FirewallSettings{})
-	} else {
-		ensureFirewallSettings()
 	}
+	// firewall_settings 始终由独立逻辑维护：结构不匹配时直接重建（不迁移旧数据）。
+	ensureFirewallSettings()
 
 	if err := DB.AutoMigrate(migrateModels...); err != nil {
 		return err
@@ -89,12 +89,13 @@ func Init() error {
 
 	// 新增的 JSON 配置列在旧库中可能为 NULL，统一初始化为空对象。
 	initFirewallJSONColumns()
-	// 删除已被 JSON 列取代的旧字段（不迁移旧数据）。
-	dropLegacyFirewallColumns()
 	migrateLockedToTrafficOver()
 	dropLegacyColumns()
 	return nil
 }
+
+// firewallJSONColumns 是 firewall_settings 当前使用的 JSON 配置列。
+var firewallJSONColumns = []string{"basic", "fet", "proxy_block", "process_block", "route", "manual_block", "dns", "cnip"}
 
 // initFirewallJSONColumns 将新增的 JSON 配置列中的 NULL 初始化为空对象，
 // 避免 GORM 扫描 NULL 到 string 失败。幂等。
@@ -102,8 +103,7 @@ func initFirewallJSONColumns() {
 	if !DB.Migrator().HasTable(&models.FirewallSettings{}) {
 		return
 	}
-	columns := []string{"basic", "fet", "proxy_block", "process_block", "route", "manual_block", "dns", "cnip"}
-	for _, col := range columns {
+	for _, col := range firewallJSONColumns {
 		q := fmt.Sprintf("UPDATE firewall_settings SET %s = '{}' WHERE %s IS NULL OR %s = ''", col, col, col)
 		if err := DB.Exec(q).Error; err != nil {
 			fmt.Printf("初始化防火墙 JSON 列 %s 失败: %v\n", col, err)
@@ -112,7 +112,7 @@ func initFirewallJSONColumns() {
 	}
 }
 
-// legacyFirewallColumns 是被 JSON 列取代的旧字段，启动时直接删除（不迁移数据）。
+// legacyFirewallColumns 是被 JSON 列取代的旧字段。
 var legacyFirewallColumns = []string{
 	"enable",
 	"enable_egress",
@@ -134,19 +134,19 @@ var legacyFirewallColumns = []string{
 	"bridge_iface",
 }
 
-// dropLegacyFirewallColumns 删除旧的扁平配置列。幂等。
-func dropLegacyFirewallColumns() {
-	if !DB.Migrator().HasTable(&models.FirewallSettings{}) {
-		return
+// firewallSettingsSchemaCurrent 判断表是否已经是新的 JSON 结构。
+func firewallSettingsSchemaCurrent(m gorm.Migrator) bool {
+	for _, col := range firewallJSONColumns {
+		if !m.HasColumn(&models.FirewallSettings{}, col) {
+			return false
+		}
 	}
 	for _, col := range legacyFirewallColumns {
-		if !DB.Migrator().HasColumn(&models.FirewallSettings{}, col) {
-			continue
-		}
-		if err := DB.Migrator().DropColumn(&models.FirewallSettings{}, col); err != nil {
-			fmt.Printf("删除 firewall_settings.%s 旧列失败: %v\n", col, err)
+		if m.HasColumn(&models.FirewallSettings{}, col) {
+			return false
 		}
 	}
+	return true
 }
 
 // migrateLegacyTrafficUsage 将旧版 traffic_usage 文本列（如 "1.2345"）转为原生数值列。
@@ -274,36 +274,26 @@ func migrateLegacyMemorySwap() {
 	}
 }
 
-// ensureFirewallSettings 为 SQLite 独立维护 firewall_settings 表结构。
+// ensureFirewallSettings 维护 firewall_settings 表结构。
 //
-// 用 PRAGMA + ALTER 做幂等的建表与补列，全程不解析建表 DDL，避免 GORM
-// SQLite 迁移器在解析复杂默认值时出错。补列后初始化 JSON 列并删除旧列。
+// 结构不匹配（缺少新 JSON 列或仍存在旧列）时直接重建表。由于不迁移旧数据，
+// 这样可以完全避开旧表 DDL 解析、逐列 ALTER/DROP 的兼容性问题。
 func ensureFirewallSettings() {
 	m := DB.Migrator()
+	if m.HasTable(&models.FirewallSettings{}) && !firewallSettingsSchemaCurrent(m) {
+		fmt.Printf("firewall_settings 表结构已变化，重建表（旧配置不迁移）\n")
+		if err := m.DropTable(&models.FirewallSettings{}); err != nil {
+			fmt.Printf("删除旧 firewall_settings 表失败: %v\n", err)
+			return
+		}
+	}
 	if !m.HasTable(&models.FirewallSettings{}) {
 		if err := m.CreateTable(&models.FirewallSettings{}); err != nil {
 			fmt.Printf("创建 firewall_settings 表失败: %v\n", err)
 			return
 		}
-	} else {
-		// 补齐历史版本缺失的列（AddColumn 直接执行 ALTER，不解析 DDL）。
-		// 遍历模型字段而非硬编码，后续新增字段也能自动补齐。
-		stmt := &gorm.Statement{DB: DB}
-		if err := stmt.Parse(&models.FirewallSettings{}); err != nil {
-			fmt.Printf("解析 firewall_settings 模型失败: %v\n", err)
-			return
-		}
-		for _, name := range stmt.Schema.DBNames {
-			if !m.HasColumn(&models.FirewallSettings{}, name) {
-				if err := m.AddColumn(&models.FirewallSettings{}, name); err != nil {
-					fmt.Printf("补充 firewall_settings.%s 列失败: %v\n", name, err)
-				}
-			}
-		}
 	}
-
 	initFirewallJSONColumns()
-	dropLegacyFirewallColumns()
 }
 
 // migrateLockedToTrafficOver 将旧列 locked 的数据迁移到 traffic_over 并删除旧列。

@@ -105,20 +105,21 @@ func (m *Manager) SaveDNSBlacklist(raw string) ([]string, error) {
 	return domains, nil
 }
 
-// updateJSONConfig 串行化单行配置的读取-修改-写回。
+// updateJSONConfig 串行化单行配置的读取-修改-写回，只更新发生变化的 JSON 列。
 func (m *Manager) updateJSONConfig(fn func(*models.FirewallSettings)) error {
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
 
 	m.mu.Lock()
-	s := m.settings
+	prev := m.settings
+	s := prev
 	m.mu.Unlock()
 
 	fn(&s)
 	if s.ID == 0 {
 		s.ID = 1
 	}
-	if err := db.DB.Save(&s).Error; err != nil {
+	if err := saveSettingsDiff(&s, prev); err != nil {
 		return err
 	}
 
@@ -126,4 +127,49 @@ func (m *Manager) updateJSONConfig(fn func(*models.FirewallSettings)) error {
 	m.settings = s
 	m.mu.Unlock()
 	return nil
+}
+
+// saveSettingsDiff 只把与 prev 相比发生变化的 JSON 列写回数据库。
+func saveSettingsDiff(next *models.FirewallSettings, prev models.FirewallSettings) error {
+	if err := next.PackJSON(); err != nil {
+		return err
+	}
+
+	updates := make(map[string]interface{})
+	if next.Enable != prev.Enable {
+		updates["basic"] = next.Basic
+	}
+	if next.EnableFETV4 != prev.EnableFETV4 ||
+		next.EnableFETV6 != prev.EnableFETV6 ||
+		next.FETBlockMinutes != prev.FETBlockMinutes {
+		updates["fet"] = next.FET
+	}
+	if next.EnableProxyBlock != prev.EnableProxyBlock {
+		updates["proxy_block"] = next.ProxyBlock
+	}
+	if next.EnableProcessBlockV4 != prev.EnableProcessBlockV4 ||
+		next.EnableProcessBlockV6 != prev.EnableProcessBlockV6 ||
+		next.BlockProcessNames != prev.BlockProcessNames ||
+		next.ProcessScanInterval != prev.ProcessScanInterval {
+		updates["process_block"] = next.ProcessBlock
+	}
+	if next.EnableEgress != prev.EnableEgress || next.DomainRoutesJSON != prev.DomainRoutesJSON {
+		updates["route"] = next.Route
+	}
+	if next.BlockedCIDRsJSON != prev.BlockedCIDRsJSON {
+		updates["manual_block"] = next.ManualBlock
+	}
+	if next.DNSBlacklist != prev.DNSBlacklist {
+		updates["dns"] = next.DNS
+	}
+	if next.CNIPV4URL != prev.CNIPV4URL || next.CNIPV6URL != prev.CNIPV6URL {
+		updates["cnip"] = next.CNIP
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	if next.ID == 0 {
+		next.ID = 1
+	}
+	return db.DB.Model(&models.FirewallSettings{}).Where("id = ?", next.ID).Updates(updates).Error
 }

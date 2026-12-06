@@ -103,25 +103,34 @@ func TestEnsureDropsLegacyColumnsWithoutMigration(t *testing.T) {
 		}
 	}
 
-	var s models.FirewallSettings
+	var count int64
+	gdb.Model(&models.FirewallSettings{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("旧数据应被清空，实际剩余 %d 行", count)
+	}
+
+	// 模拟 InitManager 重新创建默认行。
+	s := models.FirewallSettings{ID: 1}
+	if err := gdb.Create(&s).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := gdb.First(&s).Error; err != nil {
 		t.Fatal(err)
 	}
-	// 不迁移旧数据：新列初始化为 {}，读取时使用默认值。
 	if s.Enable {
-		t.Fatal("旧 enable 不应被迁移")
+		t.Fatal("默认 enable 应为 false")
 	}
 	if s.EnableFETV4 || s.EnableFETV6 {
-		t.Fatal("旧 FET 开关不应被迁移")
+		t.Fatal("默认 FET 开关应为 false")
 	}
 	if s.FETBlockMinutes != 60 {
 		t.Fatalf("FETBlockMinutes = %d, want 60", s.FETBlockMinutes)
 	}
 	if s.EnableEgress {
-		t.Fatal("旧 enable_egress 不应被迁移")
+		t.Fatal("默认 enable_egress 应为 false")
 	}
 	if s.EnableProcessBlockV4 || s.EnableProcessBlockV6 {
-		t.Fatal("旧进程封锁开关不应被迁移")
+		t.Fatal("默认进程封锁开关应为 false")
 	}
 	if s.BlockProcessNames != models.DefaultBlockProcessNames {
 		t.Fatalf("BlockProcessNames = %q", s.BlockProcessNames)
