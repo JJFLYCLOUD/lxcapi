@@ -1,13 +1,9 @@
 package firewall
 
 import (
-	"encoding/binary"
 	"fmt"
-	"math/big"
 	"net"
-	"net/netip"
 	"os/exec"
-	"sort"
 	"strings"
 
 	"lxcapi/pkg/logger"
@@ -409,98 +405,6 @@ func splitValidBlockEntries(items []string) (v4, v6 []string, invalid int) {
 	return v4, v6, invalid
 }
 
-// ipRange 表示一个地址区间（闭区间）。
-type ipRange struct {
-	start *big.Int
-	end   *big.Int
-	v6    bool
-}
-
-// compactToRanges 将 CIDR/IP 列表合并为互不重叠、互不相邻的地址区间。
-// nft interval 集合在没有 auto-merge 时会拒绝相邻/重叠元素并报 File exists，
-// 因此在写入前统一做区间合并，输出 "a-b" 或单个地址。
-func compactToRanges(items []string) []string {
-	ranges := make([]ipRange, 0, len(items))
-	for _, raw := range items {
-		var p netip.Prefix
-		if parsed, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
-			p = parsed.Masked()
-		} else if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
-			p = netip.PrefixFrom(addr, addr.BitLen())
-		} else {
-			continue
-		}
-
-		v6 := p.Addr().Is6()
-		bits := 32
-		if v6 {
-			bits = 128
-		}
-		start := addrToInt(p.Addr(), v6)
-		hostBits := bits - p.Bits()
-		size := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
-		end := new(big.Int).Sub(new(big.Int).Add(start, size), big.NewInt(1))
-		ranges = append(ranges, ipRange{start: start, end: end, v6: v6})
-	}
-
-	sort.Slice(ranges, func(i, j int) bool {
-		if ranges[i].v6 != ranges[j].v6 {
-			return !ranges[i].v6 // IPv4 在前
-		}
-		return ranges[i].start.Cmp(ranges[j].start) < 0
-	})
-
-	merged := make([]ipRange, 0, len(ranges))
-	one := big.NewInt(1)
-	for _, r := range ranges {
-		if len(merged) > 0 {
-			last := &merged[len(merged)-1]
-			if last.v6 == r.v6 {
-				limit := new(big.Int).Add(last.end, one)
-				if r.start.Cmp(limit) <= 0 { // 重叠或相邻
-					if r.end.Cmp(last.end) > 0 {
-						last.end = r.end
-					}
-					continue
-				}
-			}
-		}
-		merged = append(merged, r)
-	}
-
-	out := make([]string, 0, len(merged))
-	for _, r := range merged {
-		start := intToAddr(r.start, r.v6).String()
-		end := intToAddr(r.end, r.v6).String()
-		if start == end {
-			out = append(out, start)
-		} else {
-			out = append(out, start+"-"+end)
-		}
-	}
-	return out
-}
-
-func addrToInt(a netip.Addr, v6 bool) *big.Int {
-	if v6 {
-		b := a.As16()
-		return new(big.Int).SetBytes(b[:])
-	}
-	b := a.As4()
-	return new(big.Int).SetUint64(uint64(binary.BigEndian.Uint32(b[:])))
-}
-
-func intToAddr(x *big.Int, v6 bool) netip.Addr {
-	if v6 {
-		var b [16]byte
-		x.FillBytes(b[:])
-		return netip.AddrFrom16(b)
-	}
-	var b [4]byte
-	x.FillBytes(b[:])
-	return netip.AddrFrom4(b)
-}
-
 // SyncBlockedCIDRs 用给定 CIDR 列表整体重建 blocked4/blocked6 集合内容。
 // 会先过滤非法条目；若名单非空但没有任何有效条目，则保留现有规则不动。
 func SyncBlockedCIDRs(cidrs []string) error {
@@ -511,9 +415,6 @@ func SyncBlockedCIDRs(cidrs []string) error {
 	if invalid > 0 {
 		logger.Warn("防火墙: 忽略 %d 条非法封锁名单条目", invalid)
 	}
-	// 合并相邻/重叠区间，避免 interval 集合报 File exists。
-	v4 = compactToRanges(v4)
-	v6 = compactToRanges(v6)
 
 	if err := replaceSetElements(blockedSet4, v4); err != nil {
 		return err
@@ -525,50 +426,85 @@ func SyncBlockedCIDRs(cidrs []string) error {
 	return nil
 }
 
-// replaceSetElements 在同一个 nft 事务中先清空集合再批量写入元素。
-// 这样 flush 与 add 之间不会留出空窗，也不会被其它写入插入。
-// 使用单次 `nft -f -`（stdin 脚本）代替逐条 exec。
-// 每 chunkSize 条合并为一行，避免单行过长触发 nft 解析限制。
+// replaceSetElements 先清空集合，再按每批 100 条写入。
+// 某一批失败时只对该批回退逐条写入，下一批仍使用批量模式。
 func replaceSetElements(setName string, items []string) error {
-	const chunkSize = 500
+	const batchSize = 100
 
 	uniq := dedupeSetItems(items)
+	if err := flushSet(setName); err != nil {
+		return err
+	}
 
-	var script strings.Builder
-	script.WriteString("flush set inet ")
-	script.WriteString(filterTable)
-	script.WriteString(" ")
-	script.WriteString(setName)
-	script.WriteString("\n")
-	for i := 0; i < len(uniq); i += chunkSize {
-		end := i + chunkSize
+	var failures []string
+	for i := 0; i < len(uniq); i += batchSize {
+		end := i + batchSize
 		if end > len(uniq) {
 			end = len(uniq)
 		}
-		script.WriteString("add element inet ")
-		script.WriteString(filterTable)
-		script.WriteString(" ")
-		script.WriteString(setName)
-		script.WriteString(" { ")
-		script.WriteString(strings.Join(uniq[i:end], ", "))
-		script.WriteString(" }\n")
+		batch := uniq[i:end]
+		if err := addSetBatch(setName, batch); err != nil {
+			logger.Warn("防火墙: 集合 %s 批量写入失败(%d 条)，回退逐条: %v",
+				setName, len(batch), err)
+			if ferr := addSetBatchOneByOne(setName, batch); ferr != nil {
+				failures = append(failures, ferr.Error())
+			}
+		}
 	}
+	if len(failures) > 0 {
+		return fmt.Errorf("集合 %s 部分元素写入失败: %s", setName, strings.Join(failures, "; "))
+	}
+	return nil
+}
+
+// addSetBatch 通过一次 nft -f 写入一批元素。
+func addSetBatch(setName string, items []string) error {
+	var script strings.Builder
+	script.WriteString("add element inet ")
+	script.WriteString(filterTable)
+	script.WriteString(" ")
+	script.WriteString(setName)
+	script.WriteString(" { ")
+	script.WriteString(strings.Join(items, ", "))
+	script.WriteString(" }\n")
 
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script.String())
 	out, err := cmd.CombinedOutput()
-	if err == nil {
+	if err != nil {
+		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// addSetBatchOneByOne 逐条写入一批元素；已存在的元素跳过。
+// 不执行 flush，避免清掉前面批次已经写入的数据。
+func addSetBatchOneByOne(setName string, items []string) error {
+	conflicts := 0
+	var failed []string
+	for _, el := range items {
+		out, err := exec.Command("nft", "add", "element", "inet", filterTable, setName, "{", el, "}").CombinedOutput()
+		if err == nil {
+			continue
+		}
+		msg := strings.TrimSpace(string(out))
+		if strings.Contains(msg, "File exists") {
+			conflicts++
+			continue
+		}
+		failed = append(failed, fmt.Sprintf("%s: %v (%s)", el, err, msg))
+	}
+	if conflicts > 0 {
+		logger.Warn("防火墙: 集合 %s 逐条写入忽略 %d 个已存在元素", setName, conflicts)
+	}
+	if len(failed) == 0 {
 		return nil
 	}
-	msg := strings.TrimSpace(string(out))
-	// 数据已经合并为互不重叠区间，正常不应再出现 File exists。
-	// 如果仍出现，回退到逐条写入并忽略已存在元素，保证其余条目能落盘。
-	if strings.Contains(msg, "File exists") {
-		logger.Warn("防火墙: 集合 %s 批量写入出现 File exists，回退逐条写入", setName)
-		return replaceSetElementsOneByOne(setName, uniq)
+	// 只保留前几条错误，避免日志过长
+	if len(failed) > 3 {
+		failed = failed[:3]
 	}
-	return fmt.Errorf("nft 批量写入集合失败(%s, %d 条): %v (%s)",
-		setName, len(uniq), err, msg)
+	return fmt.Errorf("%s", strings.Join(failed, "; "))
 }
 
 func dedupeSetItems(items []string) []string {
@@ -582,29 +518,6 @@ func dedupeSetItems(items []string) []string {
 		uniq = append(uniq, it)
 	}
 	return uniq
-}
-
-func replaceSetElementsOneByOne(setName string, items []string) error {
-	if err := flushSet(setName); err != nil {
-		return err
-	}
-	conflicts := 0
-	for _, el := range items {
-		out, err := exec.Command("nft", "add", "element", "inet", filterTable, setName, "{", el, "}").CombinedOutput()
-		if err != nil {
-			msg := strings.TrimSpace(string(out))
-			if strings.Contains(msg, "File exists") {
-				conflicts++
-				continue
-			}
-			return fmt.Errorf("nft 逐条写入集合失败(%s, 元素 %s): %v (%s)",
-				setName, el, err, msg)
-		}
-	}
-	if conflicts > 0 {
-		logger.Warn("防火墙: 集合 %s 逐条写入忽略 %d 个已存在元素", setName, conflicts)
-	}
-	return nil
 }
 
 func flushSet(setName string) error {
