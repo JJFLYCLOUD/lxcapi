@@ -391,6 +391,8 @@ func main() {
 		adminAPI.GET("/firewall/chnroutes/current-urls", admin.GetChnCurrentURLs)
 		adminAPI.GET("/firewall/blocked-ports", admin.GetBlockedPorts)
 		adminAPI.GET("/firewall/process-blocks", admin.GetProcessBlocks)
+		adminAPI.GET("/firewall/dns-blacklist", admin.GetDNSBlacklist)
+		adminAPI.PUT("/firewall/dns-blacklist", admin.PutDNSBlacklist)
 	}
 
 	r.GET("/api/public/ip-pool-settings", admin.GetIPPoolSettingsPublic)

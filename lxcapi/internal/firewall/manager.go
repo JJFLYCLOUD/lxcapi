@@ -489,9 +489,11 @@ func (m *Manager) reloadEgressRoutes() error {
 	}
 
 	routes := make([]*egress.Route, 0, len(dbRoutes))
+	var hijackCIDRs []string
 	for _, dr := range dbRoutes {
 		// 域名列表为空表示「默认路由」，匹配所有未被其他规则命中的流量。
 		domains := models.ParseDomains(dr.Domains)
+		hijackCIDRs = append(hijackCIDRs, models.ParseHijackCIDRs(dr.HijackCIDRs)...)
 		routes = append(routes, &egress.Route{
 			ID:        dr.ID,
 			Name:      dr.Name,
@@ -508,6 +510,9 @@ func (m *Manager) reloadEgressRoutes() error {
 	m.mu.RUnlock()
 	if router != nil {
 		router.SetRoutes(routes)
+	}
+	if err := SyncEgressHijackCIDRs(hijackCIDRs); err != nil {
+		return err
 	}
 	logger.Info("防火墙: 已加载 %d 条出站域名路由", len(routes))
 	return nil

@@ -206,6 +206,25 @@
                 </div>
             </div>
 
+            <!-- ══ DNS 黑名单 ══ -->
+            <div class="content-box rounded-lg border border-gray-200 p-4 mb-4">
+                <div class="flex items-center justify-between mb-3">
+                    <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
+                        <span class="iconify text-purple-500" data-icon="mdi:dns" data-width="16"></span>
+                        DNS 黑名单
+                    </h2>
+                    <div class="flex items-center gap-2">
+                        <button onclick="saveDNSBlacklist()" class="btn btn-xs btn-primary">保存</button>
+                        <span id="dnsBlacklistStatus" class="text-xs text-gray-400"></span>
+                    </div>
+                </div>
+                <div class="text-xs text-gray-400 mb-2">
+                    每行一个域名；通过 Incus dnsmasq 的 address=/domain/# 返回 0.0.0.0/::。保存只写入 Incus 配置，不自动重载 dnsmasq。
+                </div>
+                <textarea id="dnsBlacklistInput" class="textarea textarea-bordered w-full h-24 text-xs font-mono"
+                    placeholder="example.com&#10;ads.example.com"></textarea>
+            </div>
+
             <!-- ══ 临时封锁端口 + 永久封锁 CIDR（并排） ══ -->
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
 
@@ -315,6 +334,10 @@
                     <label class="label py-1"><span class="label-text text-xs">域名列表（每行一条，支持 domain: / full:；留空 = 默认路由，匹配所有其他流量）</span></label>
                     <textarea id="drDomains" class="textarea textarea-bordered h-20 text-xs font-mono" placeholder="domain:example.com&#10;full:www.google.com&#10;（留空表示默认路由）"></textarea>
                 </div>
+                <div class="form-control">
+                    <label class="label py-1"><span class="label-text text-xs">劫持 CIDR（每行一个，仅 IPv4；留空 = 该规则流量不进入 TPROXY）</span></label>
+                    <textarea id="drHijackCidrs" class="textarea textarea-bordered h-20 text-xs font-mono" placeholder="142.250.0.0/15&#10;172.217.0.0/16"></textarea>
+                </div>
                 <div class="grid grid-cols-2 gap-3">
                     <div class="form-control">
                         <label class="label py-1"><span class="label-text text-xs">动作</span></label>
@@ -390,6 +413,7 @@ function refreshAll() {
     loadBlockedCidrs();
     loadDomainRoutes();
     loadChnCurrentURLs();
+    loadDNSBlacklist();
 }
 
 // ───────────────────────────── toast ─────────────────────────────
@@ -664,16 +688,21 @@ function renderDomainRoutes() {
     const actionLabel = { route: '路由', direct: '直连', block: '封锁' };
     const actionBadge = { route: 'badge-success', direct: 'badge-success', block: 'badge-ghost' };
     let html = '<div class="overflow-x-auto"><table class="table table-sm w-full">';
-    html += '<thead><tr class="text-xs text-gray-500"><th>名称</th><th>域名</th><th>动作</th><th>网卡</th><th>启用</th><th class="text-right">操作</th></tr></thead><tbody>';
+    html += '<thead><tr class="text-xs text-gray-500"><th>名称</th><th>域名</th><th>劫持 CIDR</th><th>动作</th><th>网卡</th><th>启用</th><th class="text-right">操作</th></tr></thead><tbody>';
     domainRoutes.forEach(function(r) {
         const domText = domainListText(r.domains);
         const display = domText
             ? (domText.length > 50 ? domText.substring(0, 50) + '…' : domText)
             : '（全部其他）';
+        const hijackText = domainListText(r.hijack_cidrs);
+        const hijackDisplay = hijackText
+            ? (hijackText.length > 40 ? hijackText.substring(0, 40) + '…' : hijackText)
+            : '—';
         const badge = actionBadge[r.action] || 'badge-ghost';
         html += `<tr>
             <td class="font-medium text-sm">${r.name}</td>
             <td class="font-mono text-xs text-gray-600 max-w-48 truncate" title="${domText}">${display}</td>
+            <td class="font-mono text-xs text-gray-600 max-w-40 truncate" title="${hijackText}">${hijackDisplay}</td>
             <td><span class="badge badge-sm ${badge}">${actionLabel[r.action] || r.action}</span></td>
             <td class="font-mono text-xs">${r.interface || '—'}</td>
             <td>
@@ -703,6 +732,7 @@ function showDomainRouteModal(id) {
         $('#drName').val(r.name);
         $('#drPriority').val(r.priority);
         $('#drDomains').val(domainListText(r.domains));
+        $('#drHijackCidrs').val(domainListText(r.hijack_cidrs));
         $('#drAction').val(r.action);
         // 兼容历史 direct 记录：该动作已下线，编辑时回退为路由
         if (!$('#drAction').val()) $('#drAction').val('route');
@@ -759,6 +789,7 @@ $('#domainRouteForm').on('submit', function(e) {
         name:      $('#drName').val().trim(),
         priority:  parseInt($('#drPriority').val()),
         domains:   $('#drDomains').val().trim(),
+        hijack_cidrs: $('#drHijackCidrs').val().trim(),
         action:    $('#drAction').val(),
         ip_family: $('#drIPFamily').val(),
         interface: $('#drInterface').val().trim(),
@@ -777,6 +808,39 @@ $('#domainRouteForm').on('submit', function(e) {
         }
     }).catch(function() { toast('error', '网络错误'); });
 });
+
+// ───────────────────── DNS 黑名单 ─────────────────────
+function loadDNSBlacklist() {
+    $.get('/api/admin/firewall/dns-blacklist', function(res) {
+        if (res.code === 200 && res.data) {
+            $('#dnsBlacklistInput').val(res.data.domains || '');
+        }
+    });
+}
+
+function saveDNSBlacklist() {
+    const domains = $('#dnsBlacklistInput').val();
+    $('#dnsBlacklistStatus').text('保存中…');
+    $.ajax({
+        url: '/api/admin/firewall/dns-blacklist',
+        method: 'PUT',
+        contentType: 'application/json',
+        data: JSON.stringify({ domains: domains }),
+        success: function(res) {
+            if (res.code === 200) {
+                toast('success', 'DNS 黑名单已写入 Incus 配置');
+                $('#dnsBlacklistStatus').text('已写入配置，未重载 dnsmasq');
+            } else {
+                toast('error', res.message || '保存失败');
+                $('#dnsBlacklistStatus').text('');
+            }
+        },
+        error: function() {
+            toast('error', '网络错误');
+            $('#dnsBlacklistStatus').text('');
+        }
+    });
+}
 
 // ───────────────────── ⑤ CNIP 更新 ─────────────────────
 let chnV4UpdatedAt = null;

@@ -17,7 +17,9 @@ type DomainRoute struct {
 	//   "full:www.example.com" —— 仅精确匹配 www.example.com
 	// 裸写（无前缀）等同于 domain: 语义，旧式 *.x.com / .x.com 写法同样兼容。
 	Domains string `gorm:"type:text;not null" json:"domains"`
-	Action  string `gorm:"size:20;not null;default:'route'" json:"action"`
+	// HijackCIDRs 只对这些目标 IPv4 CIDR 启用 TPROXY 劫持；空表示不劫持。
+	HijackCIDRs string `gorm:"type:text;not null;default:''" json:"hijack_cidrs"`
+	Action      string `gorm:"size:20;not null;default:'route'" json:"action"`
 	// Action 可选值：
 	//   block    – 拒绝访问
 	//   route    – 按 IPFamily / Interface 路由
@@ -86,4 +88,33 @@ func cleanDomains(in []string) []string {
 		return nil
 	}
 	return out
+}
+
+// ParseHijackCIDRs 解析劫持 CIDR 配置，兼容 JSON 数组与换行/逗号/分号分隔文本。
+func ParseHijackCIDRs(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal([]byte(raw), &arr); err == nil {
+		return cleanDomains(arr)
+	}
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ',' || r == ';'
+	})
+	return cleanDomains(fields)
+}
+
+// NormalizeHijackCIDRs 将任意输入规范化为 JSON 字符串数组。
+func NormalizeHijackCIDRs(raw string) (string, error) {
+	list := ParseHijackCIDRs(raw)
+	if list == nil {
+		list = []string{}
+	}
+	b, err := json.Marshal(list)
+	if err != nil {
+		return "", fmt.Errorf("序列化劫持 CIDR 失败: %w", err)
+	}
+	return string(b), nil
 }

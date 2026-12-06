@@ -50,6 +50,9 @@ func InitNftFilterTable() error {
 	if err := InitBlockedPortSet(); err != nil {
 		logger.Warn("防火墙: blocked_ports 集合创建失败: %v", err)
 	}
+	if err := InitEgressHijackSet(); err != nil {
+		logger.Warn("防火墙: 出站劫持集合创建失败: %v", err)
+	}
 	logger.OK("nftables 防火墙表 %s 初始化完成", filterTable)
 	return nil
 }
@@ -106,6 +109,55 @@ func RemovePortQueueRule(port int, protocol string) {
 			}
 		}
 	}
+}
+
+// InitEgressHijackSet 创建出站 TPROXY 劫持范围集合（IPv4）。
+func InitEgressHijackSet() error {
+	args := []string{"add", "set", "inet", filterTable, egressHijackSet4,
+		"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "auto-merge", ";", "}"}
+	out, err := exec.Command("nft", args...).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
+			return fmt.Errorf("nft %v 失败: %v (%s)", args, err, msg)
+		}
+	}
+	return nil
+}
+
+// SyncEgressHijackCIDRs 用给定 CIDR 列表重建出站劫持集合。
+// 只接受 IPv4；空列表表示不劫持任何流量。
+func SyncEgressHijackCIDRs(cidrs []string) error {
+	var v4 []string
+	for _, raw := range cidrs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		ip, _, err := net.ParseCIDR(raw)
+		if err != nil {
+			if ip = net.ParseIP(raw); ip == nil {
+				logger.Warn("防火墙: 忽略无效的劫持 CIDR: %s", raw)
+				continue
+			}
+		}
+		if ip.To4() == nil {
+			logger.Warn("防火墙: 忽略非 IPv4 劫持 CIDR: %s", raw)
+			continue
+		}
+		v4 = append(v4, raw)
+	}
+
+	m := GlobalManager
+	if m != nil {
+		m.rulesMu.Lock()
+		defer m.rulesMu.Unlock()
+	}
+	if err := replaceSetElements(egressHijackSet4, v4); err != nil {
+		return err
+	}
+	logger.Info("防火墙: 出站劫持 CIDR 已同步 (%d 条)", len(v4))
+	return nil
 }
 
 // AddTProxyEgressRule 在 lxcfilter prerouting 添加 TPROXY 规则，
@@ -179,6 +231,7 @@ func AddTProxyEgressRule(bridgeIface string) error {
 		"add", "rule", "inet", filterTable, "prerouting",
 		"iifname", bridgeIface,
 		"ct", "state", "new",
+		"ip", "daddr", "@" + egressHijackSet4,
 		"ip", "daddr", "!=", "10.0.0.0/8",
 		"ip", "daddr", "!=", "172.16.0.0/12",
 		"ip", "daddr", "!=", "192.168.0.0/16",
@@ -269,6 +322,9 @@ const (
 	// 进程检测封锁集合：命中进程的容器 IP（daddr 匹配，CNIP 源 drop）
 	pblockSet4 = "pblock4"
 	pblockSet6 = "pblock6"
+
+	// 出站 TPROXY 劫持范围：只有目标 IPv4 在此集合内才进入代理
+	egressHijackSet4 = "egress_hijack4"
 )
 
 // AddBlockedDropRules 添加"拒绝名单来源访问容器端口"规则（forward 链最前）。

@@ -133,13 +133,14 @@ func ListDomainRoutes(c *gin.Context) {
 // CreateDomainRoute POST /api/admin/firewall/domain-routes
 func CreateDomainRoute(c *gin.Context) {
 	var req struct {
-		Name      string `json:"name" binding:"required"`
-		Domains   string `json:"domains"`
-		Action    string `json:"action"`
-		IPFamily  string `json:"ip_family"`
-		Interface string `json:"interface"`
-		Priority  *int   `json:"priority"`
-		Enabled   *bool  `json:"enabled"`
+		Name        string `json:"name" binding:"required"`
+		Domains     string `json:"domains"`
+		HijackCIDRs string `json:"hijack_cidrs"`
+		Action      string `json:"action"`
+		IPFamily    string `json:"ip_family"`
+		Interface   string `json:"interface"`
+		Priority    *int   `json:"priority"`
+		Enabled     *bool  `json:"enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
@@ -173,14 +174,20 @@ func CreateDomainRoute(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	hijackJSON, err := normalizeHijackCIDRs(req.HijackCIDRs)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
 	dr := models.DomainRoute{
-		Name:      req.Name,
-		Domains:   domainsJSON,
-		Action:    req.Action,
-		IPFamily:  req.IPFamily,
-		Interface: req.Interface,
-		Priority:  priority,
-		Enabled:   enabled,
+		Name:        req.Name,
+		Domains:     domainsJSON,
+		HijackCIDRs: hijackJSON,
+		Action:      req.Action,
+		IPFamily:    req.IPFamily,
+		Interface:   req.Interface,
+		Priority:    priority,
+		Enabled:     enabled,
 	}
 	if err := db.DB.Create(&dr).Error; err != nil {
 		response.Error(c, http.StatusInternalServerError, "创建失败: "+err.Error())
@@ -205,13 +212,14 @@ func UpdateDomainRoute(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Name      *string `json:"name"`
-		Domains   *string `json:"domains"`
-		Action    *string `json:"action"`
-		IPFamily  *string `json:"ip_family"`
-		Interface *string `json:"interface"`
-		Priority  *int    `json:"priority"`
-		Enabled   *bool   `json:"enabled"`
+		Name        *string `json:"name"`
+		Domains     *string `json:"domains"`
+		HijackCIDRs *string `json:"hijack_cidrs"`
+		Action      *string `json:"action"`
+		IPFamily    *string `json:"ip_family"`
+		Interface   *string `json:"interface"`
+		Priority    *int    `json:"priority"`
+		Enabled     *bool   `json:"enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
@@ -227,6 +235,14 @@ func UpdateDomainRoute(c *gin.Context) {
 			return
 		}
 		dr.Domains = domainsJSON
+	}
+	if req.HijackCIDRs != nil {
+		hijackJSON, nerr := normalizeHijackCIDRs(*req.HijackCIDRs)
+		if nerr != nil {
+			response.Error(c, http.StatusBadRequest, nerr.Error())
+			return
+		}
+		dr.HijackCIDRs = hijackJSON
 	}
 	if req.Action != nil {
 		dr.Action = *req.Action
@@ -448,6 +464,38 @@ func blockedPortContainerNames(ports map[int]time.Time) map[int]string {
 	return names
 }
 
+// GetDNSBlacklist GET /api/admin/firewall/dns-blacklist
+// 实时读取本地 DNS 黑名单文件。
+func GetDNSBlacklist(c *gin.Context) {
+	domains, err := firewall.LoadDNSBlacklist()
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "读取失败: "+err.Error())
+		return
+	}
+	response.Success(c, gin.H{"domains": strings.Join(domains, "\n")})
+}
+
+// PutDNSBlacklist PUT /api/admin/firewall/dns-blacklist
+// 保存到本地文件并写入 Incus raw.dnsmasq，不主动重载 dnsmasq。
+func PutDNSBlacklist(c *gin.Context) {
+	var req struct {
+		Domains string `json:"domains"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	domains, err := firewall.SaveDNSBlacklist(req.Domains)
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	response.Success(c, gin.H{
+		"domains": strings.Join(domains, "\n"),
+		"message": "已写入 Incus 配置，未重载 dnsmasq",
+	})
+}
+
 // GetProcessBlocks GET /api/admin/firewall/process-blocks
 // 返回当前被进程检测封锁的容器列表（容器名 + IPv4 + IPv6）。
 func GetProcessBlocks(c *gin.Context) {
@@ -457,6 +505,26 @@ func GetProcessBlocks(c *gin.Context) {
 		return
 	}
 	response.Success(c, fw.GetProcessBlockedContainers())
+}
+
+// normalizeHijackCIDRs 校验劫持 CIDR（仅 IPv4）并规范化为 JSON 数组。
+func normalizeHijackCIDRs(raw string) (string, error) {
+	for _, c := range models.ParseHijackCIDRs(raw) {
+		if ip, _, err := net.ParseCIDR(c); err == nil {
+			if ip.To4() == nil {
+				return "", fmt.Errorf("仅支持 IPv4 CIDR: %s", c)
+			}
+			continue
+		}
+		ip := net.ParseIP(c)
+		if ip == nil {
+			return "", fmt.Errorf("无效的 CIDR/IP: %s", c)
+		}
+		if ip.To4() == nil {
+			return "", fmt.Errorf("仅支持 IPv4 CIDR: %s", c)
+		}
+	}
+	return models.NormalizeHijackCIDRs(raw)
 }
 
 // domainRoutePriorityTaken 检查给定优先级是否已被其他域名路由占用。
