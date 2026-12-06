@@ -536,7 +536,7 @@ func addSetElements(setName string, items []string) error {
 	if len(items) == 0 {
 		return nil
 	}
-	const chunkSize = 1000
+	const chunkSize = 500
 
 	// 去重，避免集合内重复元素触发 nft "File exists" 导致整批失败
 	seen := make(map[string]struct{}, len(items))
