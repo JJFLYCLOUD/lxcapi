@@ -87,85 +87,65 @@ func Init() error {
 		return err
 	}
 
-	// 单行 JSON 配置列在旧库中可能为 NULL，统一初始化为空值。
-	migrateFirewallJSONDefaults()
-	// 旧的 enable_process_block 单开关迁移为 IPv4/IPv6 独立开关。
-	migrateProcessBlockFamily()
-	// 一次性调整历史默认值（FET 封锁时长 2 分钟 → 60 分钟）。
-	migrateFirewallDefaults()
+	// 新增的 JSON 配置列在旧库中可能为 NULL，统一初始化为空对象。
+	initFirewallJSONColumns()
+	// 删除已被 JSON 列取代的旧字段（不迁移旧数据）。
+	dropLegacyFirewallColumns()
 	migrateLockedToTrafficOver()
 	dropLegacyColumns()
 	return nil
 }
 
-// migrateFirewallJSONDefaults 将新增的单行 JSON 列中的 NULL 初始化为空值，
+// initFirewallJSONColumns 将新增的 JSON 配置列中的 NULL 初始化为空对象，
 // 避免 GORM 扫描 NULL 到 string 失败。幂等。
-func migrateFirewallJSONDefaults() {
+func initFirewallJSONColumns() {
 	if !DB.Migrator().HasTable(&models.FirewallSettings{}) {
 		return
 	}
-	updates := []string{
-		"UPDATE firewall_settings SET domain_routes_json = '[]' WHERE domain_routes_json IS NULL OR domain_routes_json = ''",
-		"UPDATE firewall_settings SET blocked_cidrs_json = '[]' WHERE blocked_cidrs_json IS NULL OR blocked_cidrs_json = ''",
-		"UPDATE firewall_settings SET dns_blacklist = '' WHERE dns_blacklist IS NULL",
-		"UPDATE firewall_settings SET cnip_v4_url = '' WHERE cnip_v4_url IS NULL",
-		"UPDATE firewall_settings SET cnip_v6_url = '' WHERE cnip_v6_url IS NULL",
-	}
-	for _, q := range updates {
+	columns := []string{"basic", "fet", "proxy_block", "process_block", "route", "manual_block", "dns", "cnip"}
+	for _, col := range columns {
+		q := fmt.Sprintf("UPDATE firewall_settings SET %s = '{}' WHERE %s IS NULL OR %s = ''", col, col, col)
 		if err := DB.Exec(q).Error; err != nil {
-			fmt.Printf("初始化防火墙 JSON 配置列失败: %v\n", err)
+			fmt.Printf("初始化防火墙 JSON 列 %s 失败: %v\n", col, err)
 			return
 		}
 	}
 }
 
-// migrateProcessBlockFamily 把旧的单开关 enable_process_block 迁移为
-// enable_process_block_v4 / enable_process_block_v6。幂等：
-// 迁移后旧字段会被置回 false，因此不会重复覆盖用户后来的配置。
-func migrateProcessBlockFamily() {
-	if !DB.Migrator().HasTable(&models.FirewallSettings{}) {
-		return
-	}
-	var s models.FirewallSettings
-	if err := DB.First(&s).Error; err != nil {
-		return
-	}
-	if !s.EnableProcessBlock {
-		return
-	}
-
-	updates := map[string]interface{}{"enable_process_block": false}
-	// 只有两个新开关都未设置时才认为是旧配置，迁移为双栈开启；
-	// 否则说明新字段已经被使用过，只清理旧字段。
-	if !s.EnableProcessBlockV4 && !s.EnableProcessBlockV6 {
-		updates["enable_process_block_v4"] = true
-		updates["enable_process_block_v6"] = true
-	}
-	if err := DB.Model(&models.FirewallSettings{}).Where("id = ?", s.ID).Updates(updates).Error; err != nil {
-		fmt.Printf("迁移进程封锁地址族开关失败: %v\n", err)
-	}
+// legacyFirewallColumns 是被 JSON 列取代的旧字段，启动时直接删除（不迁移数据）。
+var legacyFirewallColumns = []string{
+	"enable",
+	"enable_egress",
+	"enable_fetv4",
+	"enable_fetv6",
+	"fet_block_minutes",
+	"enable_proxy_block",
+	"enable_process_block",
+	"enable_process_block_v4",
+	"enable_process_block_v6",
+	"block_process_names",
+	"process_scan_interval",
+	"domain_routes_json",
+	"blocked_cidrs_json",
+	"dns_blacklist",
+	"cnip_v4_url",
+	"cnip_v6_url",
+	"settings_version",
+	"bridge_iface",
 }
 
-// migrateFirewallDefaults 一次性更新历史默认值。
-// v0 -> v1：FET 封锁时长旧默认 2 分钟改为 60 分钟。
-// 只处理仍是旧默认值 2 的记录，用户显式设置的其他值保持不变。
-func migrateFirewallDefaults() {
+// dropLegacyFirewallColumns 删除旧的扁平配置列。幂等。
+func dropLegacyFirewallColumns() {
 	if !DB.Migrator().HasTable(&models.FirewallSettings{}) {
 		return
 	}
-	var s models.FirewallSettings
-	if err := DB.First(&s).Error; err != nil {
-		return
-	}
-	if s.SettingsVersion >= 1 {
-		return
-	}
-	updates := map[string]interface{}{"settings_version": 1}
-	if s.FETBlockMinutes == 2 {
-		updates["fet_block_minutes"] = 60
-	}
-	if err := DB.Model(&models.FirewallSettings{}).Where("id = ?", s.ID).Updates(updates).Error; err != nil {
-		fmt.Printf("迁移防火墙默认值失败: %v\n", err)
+	for _, col := range legacyFirewallColumns {
+		if !DB.Migrator().HasColumn(&models.FirewallSettings{}, col) {
+			continue
+		}
+		if err := DB.Migrator().DropColumn(&models.FirewallSettings{}, col); err != nil {
+			fmt.Printf("删除 firewall_settings.%s 旧列失败: %v\n", col, err)
+		}
 	}
 }
 
@@ -296,88 +276,34 @@ func migrateLegacyMemorySwap() {
 
 // ensureFirewallSettings 为 SQLite 独立维护 firewall_settings 表结构。
 //
-// 该表不能交给 AutoMigrate：block_process_names 的默认值形如 "xrayr|v2bx|..."，
-// GORM 的 SQLite 迁移器解析建表 DDL 时会把 "|" 误当作引号分隔符，导致其后
-// 声明的列被吞并；一旦需要 ALTER 这些列（如 process_scan_interval），就会报
-// "field `process_scan_interval` not found in origin ddl"。
-//
-// 这里用 PRAGMA + ALTER 做幂等的建表与补列，全程不解析 DDL。
+// 用 PRAGMA + ALTER 做幂等的建表与补列，全程不解析建表 DDL，避免 GORM
+// SQLite 迁移器在解析复杂默认值时出错。补列后初始化 JSON 列并删除旧列。
 func ensureFirewallSettings() {
 	m := DB.Migrator()
 	if !m.HasTable(&models.FirewallSettings{}) {
 		if err := m.CreateTable(&models.FirewallSettings{}); err != nil {
 			fmt.Printf("创建 firewall_settings 表失败: %v\n", err)
+			return
 		}
-		return
-	}
-
-	// 补齐历史版本缺失的列（AddColumn 直接执行 ALTER，不解析 DDL）。
-	// 遍历模型字段而非硬编码，后续新增字段也能自动补齐。
-	stmt := &gorm.Statement{DB: DB}
-	if err := stmt.Parse(&models.FirewallSettings{}); err != nil {
-		fmt.Printf("解析 firewall_settings 模型失败: %v\n", err)
-		return
-	}
-	for _, name := range stmt.Schema.DBNames {
-		if !m.HasColumn(&models.FirewallSettings{}, name) {
-			if err := m.AddColumn(&models.FirewallSettings{}, name); err != nil {
-				fmt.Printf("补充 firewall_settings.%s 列失败: %v\n", name, err)
+	} else {
+		// 补齐历史版本缺失的列（AddColumn 直接执行 ALTER，不解析 DDL）。
+		// 遍历模型字段而非硬编码，后续新增字段也能自动补齐。
+		stmt := &gorm.Statement{DB: DB}
+		if err := stmt.Parse(&models.FirewallSettings{}); err != nil {
+			fmt.Printf("解析 firewall_settings 模型失败: %v\n", err)
+			return
+		}
+		for _, name := range stmt.Schema.DBNames {
+			if !m.HasColumn(&models.FirewallSettings{}, name) {
+				if err := m.AddColumn(&models.FirewallSettings{}, name); err != nil {
+					fmt.Printf("补充 firewall_settings.%s 列失败: %v\n", name, err)
+				}
 			}
 		}
 	}
 
-	migrateFirewallJSONDefaults()
-
-	// process_scan_interval 若定义与模型不一致（无默认值/默认值非 60/可空），
-	// 重建该列以匹配 integer NOT NULL DEFAULT 60。
-	type pragmaColumn struct {
-		Name      string
-		Type      string
-		NotNull   int
-		DfltValue sql.NullString
-	}
-	var cols []pragmaColumn
-	if err := DB.Raw("PRAGMA table_info(firewall_settings)").Scan(&cols).Error; err != nil {
-		return
-	}
-
-	var existing *pragmaColumn
-	for i := range cols {
-		if cols[i].Name == "process_scan_interval" {
-			existing = &cols[i]
-			break
-		}
-	}
-	if existing == nil {
-		return
-	}
-
-	const def = "60"
-	isInt := strings.Contains(strings.ToUpper(existing.Type), "INT")
-	isDefault := strings.Trim(existing.DfltValue.String, "'\"") == def
-	if existing.NotNull == 1 && isInt && isDefault {
-		return
-	}
-
-	// SQLite 无法直接修改列默认值：新增正确列 → 拷数据 → 删旧列 → 改名
-	if m.HasColumn(&models.FirewallSettings{}, "process_scan_interval_new") {
-		_ = DB.Exec("ALTER TABLE firewall_settings DROP COLUMN `process_scan_interval_new`").Error
-	}
-	if err := DB.Exec("ALTER TABLE firewall_settings ADD COLUMN `process_scan_interval_new` INTEGER NOT NULL DEFAULT " + def).Error; err != nil {
-		fmt.Printf("迁移 firewall_settings.process_scan_interval 失败 (add new): %v\n", err)
-		return
-	}
-	if err := DB.Exec("UPDATE firewall_settings SET `process_scan_interval_new` = CASE WHEN `process_scan_interval` > 0 THEN `process_scan_interval` ELSE " + def + " END").Error; err != nil {
-		fmt.Printf("迁移 firewall_settings.process_scan_interval 失败 (copy): %v\n", err)
-		return
-	}
-	if err := DB.Exec("ALTER TABLE firewall_settings DROP COLUMN `process_scan_interval`").Error; err != nil {
-		fmt.Printf("迁移 firewall_settings.process_scan_interval 失败 (drop): %v\n", err)
-		return
-	}
-	if err := DB.Exec("ALTER TABLE firewall_settings RENAME COLUMN `process_scan_interval_new` TO `process_scan_interval`").Error; err != nil {
-		fmt.Printf("迁移 firewall_settings.process_scan_interval 失败 (rename): %v\n", err)
-	}
+	initFirewallJSONColumns()
+	dropLegacyFirewallColumns()
 }
 
 // migrateLockedToTrafficOver 将旧列 locked 的数据迁移到 traffic_over 并删除旧列。

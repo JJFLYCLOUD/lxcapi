@@ -33,172 +33,179 @@ func openTemp(t *testing.T, createSQL string) *gorm.DB {
 	return gdb
 }
 
+// 旧版扁平字段表结构。
 const oldSchema = `CREATE TABLE "firewall_settings" (` +
 	"`id` integer PRIMARY KEY AUTOINCREMENT," +
+	"`enable` numeric NOT NULL DEFAULT false," +
 	"`enable_fetv4` numeric NOT NULL DEFAULT false," +
 	"`enable_fetv6` numeric NOT NULL DEFAULT false," +
 	"`fet_block_minutes` integer NOT NULL DEFAULT 2," +
 	"`enable_proxy_block` numeric NOT NULL DEFAULT false," +
-	"`enable` numeric NOT NULL DEFAULT false," +
 	"`bridge_iface` text NOT NULL DEFAULT \"incusbr0\"," +
 	"`enable_egress` numeric NOT NULL DEFAULT false," +
 	"`enable_process_block` numeric NOT NULL DEFAULT false," +
-	"`block_process_names` text DEFAULT \"xrayr|v2bx|v2node|soga|heka|board-node|arinode|oxrift\")"
-
-// 历史中间版本：列存在但没有默认值
-const partialSchema = `CREATE TABLE "firewall_settings" (` +
-	"`id` integer PRIMARY KEY AUTOINCREMENT," +
-	"`enable_fetv4` numeric NOT NULL DEFAULT false," +
-	"`enable_fetv6` numeric NOT NULL DEFAULT false," +
-	"`fet_block_minutes` integer NOT NULL DEFAULT 2," +
-	"`enable_proxy_block` numeric NOT NULL DEFAULT false," +
-	"`enable` numeric NOT NULL DEFAULT false," +
-	"`bridge_iface` text NOT NULL DEFAULT \"incusbr0\"," +
-	"`enable_egress` numeric NOT NULL DEFAULT false," +
-	"`enable_process_block` numeric NOT NULL DEFAULT false," +
+	"`enable_process_block_v4` numeric NOT NULL DEFAULT false," +
+	"`enable_process_block_v6` numeric NOT NULL DEFAULT false," +
 	"`block_process_names` text DEFAULT \"xrayr|v2bx|v2node|soga|heka|board-node|arinode|oxrift\"," +
-	"`process_scan_interval` integer NOT NULL)"
+	"`process_scan_interval` integer NOT NULL DEFAULT 60," +
+	"`domain_routes_json` text," +
+	"`blocked_cidrs_json` text," +
+	"`dns_blacklist` text," +
+	"`cnip_v4_url` text," +
+	"`cnip_v6_url` text," +
+	"`settings_version` integer NOT NULL DEFAULT 0)"
 
-func TestEnsureNoColumn(t *testing.T) {
-	gdb := openTemp(t, oldSchema)
-	DB = gdb
-	ensureFirewallSettings()
-	ensureFirewallSettings() // 幂等
-
-	var typ string
-	var notnull int
-	var dflt sql.NullString
-	gdb.Raw("SELECT type, \"notnull\", dflt_value FROM pragma_table_info('firewall_settings') WHERE name='process_scan_interval'").Row().Scan(&typ, &notnull, &dflt)
-	if typ == "" {
-		t.Fatal("process_scan_interval 未创建")
-	}
-	if notnull != 1 || dflt.String != "60" {
-		t.Fatalf("列定义不正确: type=%s notnull=%d default=%v", typ, notnull, dflt)
-	}
-}
-
-func TestEnsurePartial(t *testing.T) {
-	gdb := openTemp(t, partialSchema)
-	DB = gdb
-	gdb.Exec("INSERT INTO firewall_settings (id, process_scan_interval) VALUES (1, 0)")
-	ensureFirewallSettings()
-	ensureFirewallSettings() // 幂等
-
-	var typ string
-	var notnull int
-	var dflt sql.NullString
-	gdb.Raw("SELECT type, \"notnull\", dflt_value FROM pragma_table_info('firewall_settings') WHERE name='process_scan_interval'").Row().Scan(&typ, &notnull, &dflt)
-	if notnull != 1 || dflt.String != "60" {
-		t.Fatalf("列定义未修复: type=%s notnull=%d default=%v", typ, notnull, dflt)
-	}
-	var val int
-	gdb.Raw("SELECT process_scan_interval FROM firewall_settings WHERE id=1").Row().Scan(&val)
-	if val != 60 {
-		t.Fatalf("值未规范化: %d", val)
-	}
-}
-
-func TestMigrateProcessBlockFamilyLegacy(t *testing.T) {
-	gdb := openTemp(t, oldSchema)
-	DB = gdb
-	ensureFirewallSettings()
-	if err := gdb.Exec("INSERT INTO firewall_settings (id, enable_process_block) VALUES (1, 1)").Error; err != nil {
-		t.Fatal(err)
-	}
-
-	migrateProcessBlockFamily()
-	migrateProcessBlockFamily() // 幂等
-
-	var s models.FirewallSettings
-	if err := gdb.First(&s).Error; err != nil {
-		t.Fatal(err)
-	}
-	if !s.EnableProcessBlockV4 || !s.EnableProcessBlockV6 {
-		t.Fatalf("旧开关未迁移为双栈: v4=%v v6=%v", s.EnableProcessBlockV4, s.EnableProcessBlockV6)
-	}
-	if s.EnableProcessBlock {
-		t.Fatal("迁移后旧字段应被清理")
-	}
-}
-
-func TestMigrateProcessBlockFamilyKeepsExplicitValues(t *testing.T) {
-	gdb := openTemp(t, oldSchema)
-	DB = gdb
-	ensureFirewallSettings()
-	if err := gdb.Exec("INSERT INTO firewall_settings (id, enable_process_block, enable_process_block_v4, enable_process_block_v6) VALUES (1, 1, 1, 0)").Error; err != nil {
-		t.Fatal(err)
-	}
-
-	migrateProcessBlockFamily()
-
-	var s models.FirewallSettings
-	if err := gdb.First(&s).Error; err != nil {
-		t.Fatal(err)
-	}
-	if !s.EnableProcessBlockV4 || s.EnableProcessBlockV6 {
-		t.Fatalf("不应覆盖已有地址族配置: v4=%v v6=%v", s.EnableProcessBlockV4, s.EnableProcessBlockV6)
-	}
-	if s.EnableProcessBlock {
-		t.Fatal("迁移后旧字段应被清理")
-	}
-}
-
-func TestMigrateFirewallDefaultsFETBlockMinutes(t *testing.T) {
-	gdb := openTemp(t, oldSchema)
-	DB = gdb
-	ensureFirewallSettings()
-	if err := gdb.Exec("INSERT INTO firewall_settings (id, fet_block_minutes) VALUES (1, 2)").Error; err != nil {
-		t.Fatal(err)
-	}
-
-	migrateFirewallDefaults()
-	migrateFirewallDefaults() // 幂等：版本号已升级
-
-	var s models.FirewallSettings
-	if err := gdb.First(&s).Error; err != nil {
-		t.Fatal(err)
-	}
-	if s.FETBlockMinutes != 60 {
-		t.Fatalf("FETBlockMinutes = %d, want 60", s.FETBlockMinutes)
-	}
-	if s.SettingsVersion != 1 {
-		t.Fatalf("SettingsVersion = %d, want 1", s.SettingsVersion)
-	}
-}
-
-func TestMigrateFirewallDefaultsKeepsCustomValue(t *testing.T) {
-	gdb := openTemp(t, oldSchema)
-	DB = gdb
-	ensureFirewallSettings()
-	if err := gdb.Exec("INSERT INTO firewall_settings (id, fet_block_minutes) VALUES (1, 30)").Error; err != nil {
-		t.Fatal(err)
-	}
-
-	migrateFirewallDefaults()
-
-	var s models.FirewallSettings
-	if err := gdb.First(&s).Error; err != nil {
-		t.Fatal(err)
-	}
-	if s.FETBlockMinutes != 30 {
-		t.Fatalf("自定义值被覆盖: FETBlockMinutes = %d, want 30", s.FETBlockMinutes)
-	}
-	if s.SettingsVersion != 1 {
-		t.Fatalf("SettingsVersion = %d, want 1", s.SettingsVersion)
-	}
-}
+var newColumns = []string{"basic", "fet", "proxy_block", "process_block", "route", "manual_block", "dns", "cnip"}
 
 func TestEnsureFreshTable(t *testing.T) {
 	gdb := openTemp(t, "")
 	DB = gdb
 	ensureFirewallSettings()
-	ensureFirewallSettings()
+	ensureFirewallSettings() // 幂等
+
 	if !gdb.Migrator().HasTable(&models.FirewallSettings{}) {
 		t.Fatal("表未创建")
 	}
-	var cnt int
-	gdb.Raw("SELECT count(*) FROM pragma_table_info('firewall_settings') WHERE name='process_scan_interval' AND dflt_value='60'").Row().Scan(&cnt)
-	if cnt != 1 {
-		t.Fatal("新表列定义不正确")
+	for _, col := range newColumns {
+		if !gdb.Migrator().HasColumn(&models.FirewallSettings{}, col) {
+			t.Fatalf("新列 %s 未创建", col)
+		}
+	}
+	for _, col := range legacyFirewallColumns {
+		if gdb.Migrator().HasColumn(&models.FirewallSettings{}, col) {
+			t.Fatalf("旧列 %s 不应存在", col)
+		}
+	}
+}
+
+func TestEnsureDropsLegacyColumnsWithoutMigration(t *testing.T) {
+	gdb := openTemp(t, oldSchema)
+	DB = gdb
+	if err := gdb.Exec(`INSERT INTO firewall_settings
+		(id, enable, enable_fetv4, enable_fetv6, fet_block_minutes, enable_egress,
+		 enable_process_block, enable_process_block_v4, enable_process_block_v6,
+		 block_process_names, process_scan_interval)
+		VALUES (1, 1, 1, 1, 2, 1, 1, 1, 1, 'old|names', 30)`).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	ensureFirewallSettings()
+	ensureFirewallSettings() // 幂等
+
+	for _, col := range legacyFirewallColumns {
+		if gdb.Migrator().HasColumn(&models.FirewallSettings{}, col) {
+			t.Fatalf("旧列 %s 未被删除", col)
+		}
+	}
+	for _, col := range newColumns {
+		if !gdb.Migrator().HasColumn(&models.FirewallSettings{}, col) {
+			t.Fatalf("新列 %s 未创建", col)
+		}
+	}
+
+	var s models.FirewallSettings
+	if err := gdb.First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 不迁移旧数据：新列初始化为 {}，读取时使用默认值。
+	if s.Enable {
+		t.Fatal("旧 enable 不应被迁移")
+	}
+	if s.EnableFETV4 || s.EnableFETV6 {
+		t.Fatal("旧 FET 开关不应被迁移")
+	}
+	if s.FETBlockMinutes != 60 {
+		t.Fatalf("FETBlockMinutes = %d, want 60", s.FETBlockMinutes)
+	}
+	if s.EnableEgress {
+		t.Fatal("旧 enable_egress 不应被迁移")
+	}
+	if s.EnableProcessBlockV4 || s.EnableProcessBlockV6 {
+		t.Fatal("旧进程封锁开关不应被迁移")
+	}
+	if s.BlockProcessNames != models.DefaultBlockProcessNames {
+		t.Fatalf("BlockProcessNames = %q", s.BlockProcessNames)
+	}
+	if s.ProcessScanInterval != 60 {
+		t.Fatalf("ProcessScanInterval = %d, want 60", s.ProcessScanInterval)
+	}
+	if s.DomainRoutesJSON != "[]" || s.BlockedCIDRsJSON != "[]" {
+		t.Fatalf("JSON 默认值不正确: routes=%q blocked=%q", s.DomainRoutesJSON, s.BlockedCIDRsJSON)
+	}
+}
+
+func TestFirewallSettingsJSONRoundTrip(t *testing.T) {
+	gdb := openTemp(t, "")
+	DB = gdb
+	ensureFirewallSettings()
+
+	in := models.FirewallSettings{
+		ID:                   1,
+		Enable:               true,
+		EnableEgress:         true,
+		EnableFETV4:          true,
+		EnableFETV6:          false,
+		FETBlockMinutes:      15,
+		EnableProxyBlock:     true,
+		EnableProcessBlockV4: true,
+		EnableProcessBlockV6: true,
+		BlockProcessNames:    "xray|sing-box",
+		ProcessScanInterval:  30,
+		DomainRoutesJSON:     `[{"id":1,"name":"r1"}]`,
+		BlockedCIDRsJSON:     `[{"id":1,"cidr":"1.2.3.0/24"}]`,
+		DNSBlacklist:         "a.com\nb.com",
+		CNIPV4URL:            "https://example.com/v4",
+		CNIPV6URL:            "https://example.com/v6",
+	}
+	if err := gdb.Create(&in).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 存储列必须是 JSON。
+	var raw struct {
+		Basic        string `gorm:"column:basic"`
+		FET          string `gorm:"column:fet"`
+		ProxyBlock   string `gorm:"column:proxy_block"`
+		ProcessBlock string `gorm:"column:process_block"`
+		Route        string `gorm:"column:route"`
+		ManualBlock  string `gorm:"column:manual_block"`
+		DNS          string `gorm:"column:dns"`
+		CNIP         string `gorm:"column:cnip"`
+	}
+	if err := gdb.Raw("SELECT basic, fet, proxy_block, process_block, route, manual_block, dns, cnip FROM firewall_settings WHERE id = 1").Scan(&raw).Error; err != nil {
+		t.Fatal(err)
+	}
+	for name, val := range map[string]string{
+		"basic": raw.Basic, "fet": raw.FET, "proxy_block": raw.ProxyBlock,
+		"process_block": raw.ProcessBlock, "route": raw.Route, "manual_block": raw.ManualBlock,
+		"dns": raw.DNS, "cnip": raw.CNIP,
+	} {
+		if val == "" || val[0] != '{' {
+			t.Fatalf("列 %s 不是 JSON 对象: %q", name, val)
+		}
+	}
+
+	var out models.FirewallSettings
+	if err := gdb.First(&out).Error; err != nil {
+		t.Fatal(err)
+	}
+	if out.Enable != in.Enable || out.EnableEgress != in.EnableEgress ||
+		out.EnableFETV4 != in.EnableFETV4 || out.EnableFETV6 != in.EnableFETV6 ||
+		out.FETBlockMinutes != in.FETBlockMinutes || out.EnableProxyBlock != in.EnableProxyBlock ||
+		out.EnableProcessBlockV4 != in.EnableProcessBlockV4 || out.EnableProcessBlockV6 != in.EnableProcessBlockV6 ||
+		out.BlockProcessNames != in.BlockProcessNames || out.ProcessScanInterval != in.ProcessScanInterval {
+		t.Fatalf("扁平字段回读不一致: %+v", out)
+	}
+	if out.DomainRoutesJSON != in.DomainRoutesJSON {
+		t.Fatalf("DomainRoutesJSON = %q, want %q", out.DomainRoutesJSON, in.DomainRoutesJSON)
+	}
+	if out.BlockedCIDRsJSON != in.BlockedCIDRsJSON {
+		t.Fatalf("BlockedCIDRsJSON = %q, want %q", out.BlockedCIDRsJSON, in.BlockedCIDRsJSON)
+	}
+	if out.DNSBlacklist != in.DNSBlacklist {
+		t.Fatalf("DNSBlacklist = %q, want %q", out.DNSBlacklist, in.DNSBlacklist)
+	}
+	if out.CNIPV4URL != in.CNIPV4URL || out.CNIPV6URL != in.CNIPV6URL {
+		t.Fatalf("CNIP URL 不一致: %q %q", out.CNIPV4URL, out.CNIPV6URL)
 	}
 }

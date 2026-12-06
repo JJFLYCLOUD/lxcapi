@@ -83,7 +83,6 @@ func InitManager() error {
 			ProcessScanInterval: 60,
 			DomainRoutesJSON:    "[]",
 			BlockedCIDRsJSON:    "[]",
-			SettingsVersion:     1,
 		}
 		if err := db.DB.Create(&s).Error; err != nil {
 			return fmt.Errorf("防火墙设置初始化失败: %w", err)
@@ -463,7 +462,6 @@ func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	s.DNSBlacklist = current.DNSBlacklist
 	s.CNIPV4URL = current.CNIPV4URL
 	s.CNIPV6URL = current.CNIPV6URL
-	s.SettingsVersion = current.SettingsVersion
 	s.EnableProcessBlock = false
 
 	if s.FETBlockMinutes <= 0 {
@@ -997,20 +995,21 @@ func (m *Manager) updateCNIPURLs(v4URL, v6URL string) {
 	defer m.configMu.Unlock()
 
 	m.mu.Lock()
-	m.chnV4URL = v4URL
-	m.chnV6URL = v6URL
 	s := m.settings
 	s.CNIPV4URL = v4URL
 	s.CNIPV6URL = v6URL
-	m.settings = s
+	m.chnV4URL = v4URL
+	m.chnV6URL = v6URL
 	m.mu.Unlock()
 
-	if err := db.DB.Model(&models.FirewallSettings{}).Where("id = ?", s.ID).Updates(map[string]interface{}{
-		"cnip_v4_url": v4URL,
-		"cnip_v6_url": v6URL,
-	}).Error; err != nil {
+	if err := db.DB.Save(&s).Error; err != nil {
 		logger.Warn("防火墙: 保存 CNIP 源 URL 失败: %v", err)
+		return
 	}
+
+	m.mu.Lock()
+	m.settings = s
+	m.mu.Unlock()
 }
 
 // GetChnURLs returns the currently active CNIP source URLs.

@@ -24,7 +24,7 @@ func GetFirewallSettings(c *gin.Context) {
 		// manager 未初始化（极少发生），直接读库
 		var s models.FirewallSettings
 		if err := db.DB.First(&s).Error; err != nil {
-			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 60, ProcessScanInterval: 60, SettingsVersion: 1}
+			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 60, ProcessScanInterval: 60, BlockProcessNames: models.DefaultBlockProcessNames}
 		}
 		response.Success(c, s)
 		return
@@ -59,7 +59,7 @@ func PutFirewallSettings(c *gin.Context) {
 	} else {
 		// fallback：直接读库（manager 未初始化时）
 		if err := db.DB.First(&s).Error; err != nil {
-			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 60, ProcessScanInterval: 60, SettingsVersion: 1}
+			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 60, ProcessScanInterval: 60, BlockProcessNames: models.DefaultBlockProcessNames}
 		}
 	}
 
