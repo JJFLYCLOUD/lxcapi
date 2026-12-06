@@ -15,9 +15,12 @@ func IsSOCKSProxy(data []byte) bool {
 	return false
 }
 
-// isSocks4Request 验证 SOCKS4/4a CONNECT 请求格式：
-//   VN(1) CD(1) DSTPORT(2) DSTIP(4) USERID(var \x00)
-//   SOCKS4a: DSTIP=0.0.0.X 后附域名 \x00
+// isSocks4Request 验证完整的 SOCKS4/4a 请求：
+//
+//	VN(1) CD(1) DSTPORT(2) DSTIP(4) USERID(\x00) [SOCKS4a HOSTNAME(\x00)]
+//
+// 客户端发送请求后会等待服务端响应，因此首包内不应有额外数据。
+// USERID/HOSTNAME 必须是可打印 ASCII，降低二进制协议误判。
 func isSocks4Request(data []byte) bool {
 	if len(data) < 9 {
 		return false
@@ -26,27 +29,55 @@ func isSocks4Request(data []byte) bool {
 	if data[0] != 0x04 {
 		return false
 	}
-	cd := data[1]
-	if cd != 0x01 && cd != 0x02 {
+	if data[1] != 0x01 && data[1] != 0x02 {
 		return false
 	}
 	port := int(data[2])<<8 | int(data[3])
 	if port == 0 {
 		return false
 	}
-	// 至少要有一个 NULL 终止的 USERID
-	nullAt := -1
-	for i := 8; i < len(data); i++ {
-		if data[i] == 0x00 {
-			nullAt = i
-			break
+
+	// USERID：以 NUL 结尾，内容为可打印 ASCII（允许空串）
+	i := 8
+	for i < len(data) && data[i] != 0x00 {
+		if data[i] < 0x20 || data[i] > 0x7e {
+			return false
 		}
+		i++
 	}
-	return nullAt >= 8
+	if i >= len(data) {
+		return false // 缺少 NUL 终止符
+	}
+	i++
+
+	// SOCKS4a：DSTIP = 0.0.0.x（x != 0）时需要域名
+	dstIP := data[4:8]
+	isSocks4a := dstIP[0] == 0 && dstIP[1] == 0 && dstIP[2] == 0 && dstIP[3] != 0
+	if isSocks4a {
+		start := i
+		for i < len(data) && data[i] != 0x00 {
+			if data[i] < 0x20 || data[i] > 0x7e {
+				return false
+			}
+			i++
+		}
+		if i >= len(data) || i == start {
+			return false // 域名缺失或未终止
+		}
+		i++
+	}
+
+	// 请求必须正好在首包结束（客户端此时在等待 SOCKS 响应）
+	return i == len(data)
 }
 
 // isSocks5Greeting 验证 SOCKS5 客户端问候消息：
-//   VER(1=0x05) NMETHODS(1) METHODS(NMETHODS bytes)
+//
+//	VER(1=0x05) NMETHODS(1) METHODS(NMETHODS bytes)
+//
+// 要求长度精确匹配、方法字节均合法且至少提供 no-auth / username-password
+// 之一。若首包在问候后还携带了完整的 CONNECT 请求（少见的 pipelining），
+// 也会做完整校验。相比旧实现，随机二进制数据更难命中。
 func isSocks5Greeting(data []byte) bool {
 	if len(data) < 3 {
 		return false
@@ -55,21 +86,82 @@ func isSocks5Greeting(data []byte) bool {
 		return false
 	}
 	nMethods := int(data[1])
-	if nMethods == 0 || nMethods > 255 {
+	if nMethods < 1 || nMethods > 8 {
 		return false
 	}
-	// 数据应包含 2 + nMethods 字节
-	if len(data) < 2+nMethods {
+	end := 2 + nMethods
+	if len(data) < end {
 		return false
 	}
-	// METHODS 中至少有一个合法值（0x00=无需认证, 0x02=用户名密码, 0xFF=无可接受方法）
-	for i := 2; i < 2+nMethods; i++ {
-		m := data[i]
-		if m == 0x00 || m == 0x01 || m == 0x02 || m == 0x03 || m == 0xFF {
-			return true
+
+	hasStandardAuth := false
+	for _, m := range data[2:end] {
+		switch m {
+		case 0x00, 0x01, 0x02, 0x03:
+			if m == 0x00 || m == 0x02 {
+				hasStandardAuth = true
+			}
+		default:
+			return false
 		}
 	}
-	return false
+	if !hasStandardAuth {
+		return false
+	}
+	if len(data) == end {
+		return true
+	}
+	// 兼容 greeting 后紧跟 CONNECT 请求的非标准客户端
+	return isSocks5ConnectRequest(data[end:])
+}
+
+// isSocks5ConnectRequest 校验完整 SOCKS5 请求头与地址，且长度必须精确匹配。
+func isSocks5ConnectRequest(p []byte) bool {
+	if len(p) < 4 {
+		return false
+	}
+	if p[0] != 0x05 { // VER
+		return false
+	}
+	if p[1] != 0x01 && p[1] != 0x02 && p[1] != 0x03 { // CMD: CONNECT/BIND/UDP ASSOCIATE
+		return false
+	}
+	if p[2] != 0x00 { // RSV
+		return false
+	}
+
+	var need int
+	var host []byte
+	switch p[3] { // ATYP
+	case 0x01: // IPv4
+		need = 4 + 4 + 2
+	case 0x04: // IPv6
+		need = 4 + 16 + 2
+	case 0x03: // domain
+		if len(p) < 5 {
+			return false
+		}
+		hostLen := int(p[4])
+		if hostLen == 0 {
+			return false
+		}
+		need = 4 + 1 + hostLen + 2
+		if len(p) >= 5+hostLen {
+			host = p[5 : 5+hostLen]
+		}
+	default:
+		return false
+	}
+	if len(p) != need {
+		return false
+	}
+	for _, b := range host {
+		if b < 0x20 || b > 0x7e {
+			return false
+		}
+	}
+	port := int(p[len(p)-2])<<8 | int(p[len(p)-1])
+	return port != 0
 }
 
 // IsHTTPProxy 检测 TCP 流的第一个数据包是否为 HTTP CONNECT 代理请求或

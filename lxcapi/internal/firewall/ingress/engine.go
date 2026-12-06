@@ -69,10 +69,11 @@ type flowKey struct {
 	dstPort uint16
 }
 
-// flowState 记录该流是否还在等待首个 payload 包。
+// flowState 记录该流是否还在等待首个 payload 包，或已被判定为代理。
 type flowState struct {
 	expectSeq uint32    // 首个 payload 的期望序列号（SYN 的 seq+1）
 	waiting   bool      // 尚未完成首包检测
+	blocked   bool      // 已判定为代理，后续包一律丢弃
 	lastSeen  time.Time // 最近一次看到该流的时间
 }
 
@@ -245,12 +246,19 @@ func (e *Engine) classify(raw []byte) int {
 	}
 
 	// 按 TCP 流只检测首个 payload 包；TLS 等正常流量的中段数据不再参与 FET。
+	var flowKeyVal flowKey
+	hasFlowKey := false
 	if tcp != nil {
 		if srcIP == nil || dstIP == nil {
 			return nfqueue.NfAccept
 		}
-		key := makeFlowKey(srcIP, uint16(tcp.SrcPort), dstIP, dstPort)
-		if !e.tcpFlowShouldAnalyze(key, tcp.Seq, tcp.SYN && !tcp.ACK, len(payload)) {
+		flowKeyVal = makeFlowKey(srcIP, uint16(tcp.SrcPort), dstIP, dstPort)
+		hasFlowKey = true
+		analyze, blocked := e.tcpFlowDecision(flowKeyVal, tcp.Seq, tcp.SYN && !tcp.ACK, len(payload))
+		if blocked {
+			return nfqueue.NfDrop
+		}
+		if !analyze {
 			return nfqueue.NfAccept
 		}
 	}
@@ -258,8 +266,11 @@ func (e *Engine) classify(raw []byte) int {
 		return nfqueue.NfAccept
 	}
 
-	// proxy_block 优先检测（明文协议，直接 drop）
+	// proxy_block 优先检测（明文协议，直接 drop 并封锁整条流）
 	if enableProxy && (IsSOCKSProxy(payload) || IsHTTPProxy(payload)) {
+		if hasFlowKey {
+			e.markFlowBlocked(flowKeyVal)
+		}
 		logger.Info("防火墙: 封锁代理协议 dport=%d", dstPort)
 		return nfqueue.NfDrop
 	}
@@ -306,10 +317,13 @@ func makeFlowKey(srcIP net.IP, srcPort uint16, dstIP net.IP, dstPort uint16) flo
 	return k
 }
 
-// tcpFlowShouldAnalyze 判断该 TCP 包是否是当前流的首个 payload 包。
-// 只有满足「观察到客户端 SYN」且「序列号等于 ISN+1」时才返回 true；
+// tcpFlowDecision 判断该 TCP 包是否需要执行检测，以及该流是否已被判定为代理。
+//   - analyze=true：当前包是该流的首个 payload，应执行一次检测
+//   - blocked=true：该流已被判定为代理，当前包（含首包重传）必须丢弃
+//
+// 只有满足「观察到客户端 SYN」且「序列号等于 ISN+1」时才返回 analyze=true；
 // 未观察到 SYN 的连接（规则中途启用/连接已建立）直接跳过检测。
-func (e *Engine) tcpFlowShouldAnalyze(key flowKey, seq uint32, syn bool, payloadLen int) bool {
+func (e *Engine) tcpFlowDecision(key flowKey, seq uint32, syn bool, payloadLen int) (analyze, blocked bool) {
 	e.flowMu.Lock()
 	defer e.flowMu.Unlock()
 
@@ -318,40 +332,55 @@ func (e *Engine) tcpFlowShouldAnalyze(key flowKey, seq uint32, syn bool, payload
 
 	if syn {
 		// 每个 SYN 都视为（重新）建立连接：端口复用后同一 4 元组会再次收到 SYN。
-		// 握手前的 SYN 重传使用相同 ISN，重复覆盖不会造成误判。
+		// 新连接不受上一条连接代理判定影响。
 		if !ok && !e.ensureFlowCapacityLocked() {
-			return false
+			return false, false
 		}
 		st = &flowState{expectSeq: seq + 1, waiting: true, lastSeen: now}
 		e.flows[key] = st
 		// TCP Fast Open：SYN 携带数据时，payload 从 seq+1 开始
 		if payloadLen > 0 {
 			st.waiting = false
-			return true
+			return true, false
 		}
-		return false
+		return false, false
 	}
 
 	if !ok {
 		// 没有见过 SYN：可能是规则启用前已建立的连接，或乱序到达的后续包。
 		// 标记为不检测，避免把 TLS record 中段误判为 FET。
 		if !e.ensureFlowCapacityLocked() {
-			return false
+			return false, false
 		}
 		e.flows[key] = &flowState{waiting: false, lastSeen: now}
-		return false
+		return false, false
 	}
 
 	st.lastSeen = now
+	if st.blocked {
+		return false, true
+	}
 	if !st.waiting || payloadLen == 0 {
-		return false
+		return false, false
 	}
 	if seq != st.expectSeq {
 		// 乱序/重传：等待真正的首包，不分析当前段。
-		return false
+		return false, false
 	}
 	st.waiting = false
-	return true
+	return true, false
+}
+
+// markFlowBlocked 将整条流标记为已封锁，后续包全部丢弃，
+// 避免代理客户端通过 TCP 重传首包绕过检测。
+func (e *Engine) markFlowBlocked(key flowKey) {
+	e.flowMu.Lock()
+	defer e.flowMu.Unlock()
+	if st, ok := e.flows[key]; ok {
+		st.blocked = true
+		st.waiting = false
+		st.lastSeen = time.Now()
+	}
 }
 
 // ensureFlowCapacityLocked 判断流表是否还能容纳新条目（调用方需持有 flowMu）。
