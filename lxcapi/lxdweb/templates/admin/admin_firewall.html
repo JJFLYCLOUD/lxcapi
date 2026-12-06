@@ -508,7 +508,7 @@ function loadBlockedPorts() {
         }
         ports.sort(function(a, b) { return a.port - b.port; });
         let html = '<div class="overflow-x-auto"><table class="table table-xs w-full">';
-        html += '<thead><tr class="text-xs text-gray-500"><th>端口</th><th>到期时间（UTC）</th><th>剩余</th></tr></thead><tbody>';
+        html += '<thead><tr class="text-xs text-gray-500"><th>端口</th><th>所属容器</th><th>剩余</th></tr></thead><tbody>';
         const now = Date.now();
         ports.forEach(function(p) {
             const exp = new Date(p.expires_at);
@@ -516,7 +516,7 @@ function loadBlockedPorts() {
             const remStr = rem >= 60 ? Math.floor(rem / 60) + ' 分 ' + (rem % 60) + ' 秒' : rem + ' 秒';
             html += `<tr>
                 <td class="font-mono font-semibold">${p.port}</td>
-                <td class="font-mono text-xs">${p.expires_at}</td>
+                <td class="text-xs">${p.container_name || '—'}</td>
                 <td class="text-orange-600 text-xs">${remStr}</td>
             </tr>`;
         });

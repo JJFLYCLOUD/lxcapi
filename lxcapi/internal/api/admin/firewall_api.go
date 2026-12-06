@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"lxcapi/internal/db"
@@ -377,7 +378,7 @@ func UpdateChnRoutes(c *gin.Context) {
 }
 
 // GetBlockedPorts GET /api/admin/firewall/blocked-ports
-// 返回当前因 FET 命中而被封锁的端口及到期时间。
+// 返回当前因 FET 命中而被封锁的端口、所属容器及到期时间。
 // 防火墙未启用时返回空列表（不报错），前端据此判断总开关状态。
 func GetBlockedPorts(c *gin.Context) {
 	fw := firewall.GlobalManager
@@ -386,18 +387,59 @@ func GetBlockedPorts(c *gin.Context) {
 		return
 	}
 	ports := fw.PausedPorts()
+	containers := blockedPortContainerNames(ports)
 	type portEntry struct {
-		Port      int    `json:"port"`
-		ExpiresAt string `json:"expires_at"`
+		Port          int    `json:"port"`
+		ContainerName string `json:"container_name"`
+		ExpiresAt     string `json:"expires_at"`
 	}
 	entries := make([]portEntry, 0, len(ports))
 	for port, exp := range ports {
 		entries = append(entries, portEntry{
-			Port:      port,
-			ExpiresAt: exp.UTC().Format("2006-01-02T15:04:05Z"),
+			Port:          port,
+			ContainerName: containers[port],
+			ExpiresAt:     exp.UTC().Format("2006-01-02T15:04:05Z"),
 		})
 	}
 	response.Success(c, entries)
+}
+
+// blockedPortContainerNames 根据端口映射表解析封锁端口所属容器。
+// 支持 PublicPortEnd 区间；同一公网端口存在多条映射时取第一条。
+func blockedPortContainerNames(ports map[int]time.Time) map[int]string {
+	names := make(map[int]string, len(ports))
+	if len(ports) == 0 {
+		return names
+	}
+
+	var v4 []models.PortMappingV4
+	var v6 []models.PortMappingV6
+	db.DB.Find(&v4)
+	db.DB.Find(&v6)
+
+	assign := func(start, end int, container string) {
+		if container == "" {
+			return
+		}
+		if end < start {
+			end = start
+		}
+		for port := range ports {
+			if port < start || port > end {
+				continue
+			}
+			if _, exists := names[port]; !exists {
+				names[port] = container
+			}
+		}
+	}
+	for _, m := range v4 {
+		assign(m.PublicPort, m.PublicPortEnd, m.ContainerName)
+	}
+	for _, m := range v6 {
+		assign(m.PublicPort, m.PublicPortEnd, m.ContainerName)
+	}
+	return names
 }
 
 // GetProcessBlocks GET /api/admin/firewall/process-blocks
