@@ -7,7 +7,9 @@ package ingress
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync"
+	"time"
 
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/google/gopacket"
@@ -18,6 +20,14 @@ import (
 const (
 	queueNum  = 4032 // 防火墙专用 NFQUEUE 编号，避开常见服务
 	queueSize = 4096
+
+	// maxFlowEntries 限制流状态表容量，超过时整体清空（新连接会重新建立状态，
+	// 清空只会让正在进行的连接跳过检测，不会造成误封）。
+	maxFlowEntries = 65536
+	// flowIdleTimeout 是流状态的空闲回收时间。
+	flowIdleTimeout = 5 * time.Minute
+	// flowCleanupInterval 是流状态扫描周期。
+	flowCleanupInterval = 30 * time.Second
 )
 
 // Engine 在 NFQUEUE 上对入站 TCP 流量进行协议检测和访问控制。
@@ -26,6 +36,10 @@ const (
 //   - enableProxyBlock: 对所有已注册端口屏蔽 SOCKS/HTTP 代理协议（直接 drop）
 //
 // 两个 flag 独立，同时开启则每包做两种检测。
+//
+// 为避免把 TLS 等正常流量的中段数据误判为 FET，检测按 TCP 流进行：
+// 只有观察到 SYN、且首个 payload 的序列号等于 ISN+1 时才执行一次检测，
+// 之后该流直接放行（与 OpenGFW 的「流首包」语义一致）。
 type Engine struct {
 	mu sync.RWMutex
 
@@ -38,9 +52,28 @@ type Engine struct {
 	// fetBlocking 防止同一端口在规则移除前被大量并发包重复触发回调。
 	fetBlocking map[int]bool
 
+	// 流状态表：只有表内 waiting 状态的首个 payload 包会进入检测。
+	flowMu sync.Mutex
+	flows  map[flowKey]*flowState
+
 	nf     *nfqueue.Nfqueue
 	ctx    context.Context
 	cancel context.CancelFunc
+}
+
+// flowKey 标识一条 TCP 流（仅入方向：客户端 → 映射端口）。
+type flowKey struct {
+	srcIP   [16]byte
+	dstIP   [16]byte
+	srcPort uint16
+	dstPort uint16
+}
+
+// flowState 记录该流是否还在等待首个 payload 包。
+type flowState struct {
+	expectSeq uint32    // 首个 payload 的期望序列号（SYN 的 seq+1）
+	waiting   bool      // 尚未完成首包检测
+	lastSeen  time.Time // 最近一次看到该流的时间
 }
 
 // NewEngine 创建入站检测引擎，不立即启动 NFQUEUE 监听。
@@ -48,6 +81,7 @@ func NewEngine() *Engine {
 	return &Engine{
 		ports:       make(map[int]bool),
 		fetBlocking: make(map[int]bool),
+		flows:       make(map[flowKey]*flowState),
 	}
 }
 
@@ -111,6 +145,7 @@ func (e *Engine) Start() error {
 		e.nf = nil
 		return fmt.Errorf("注册 NFQUEUE 回调失败: %w", err)
 	}
+	go e.flowCleanup(ctx)
 	logger.OK("防火墙入站检测引擎已启动 (NFQUEUE %d)", queueNum)
 	return nil
 }
@@ -126,6 +161,29 @@ func (e *Engine) Stop() {
 	if e.nf != nil {
 		e.nf.Close()
 		e.nf = nil
+	}
+	e.flowMu.Lock()
+	e.flows = make(map[flowKey]*flowState)
+	e.flowMu.Unlock()
+}
+
+// flowCleanup 定期回收空闲的流状态。
+func (e *Engine) flowCleanup(ctx context.Context) {
+	ticker := time.NewTicker(flowCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			e.flowMu.Lock()
+			for k, st := range e.flows {
+				if now.Sub(st.lastSeen) >= flowIdleTimeout {
+					delete(e.flows, k)
+				}
+			}
+			e.flowMu.Unlock()
+		}
 	}
 }
 
@@ -147,15 +205,24 @@ func (e *Engine) processPacket(a nfqueue.Attribute) int {
 func (e *Engine) classify(raw []byte) int {
 	var dstPort uint16
 	var payload []byte
+	var tcp *layers.TCP
+	var srcIP, dstIP net.IP
 
 	layerType := layers.LayerTypeIPv4
 	if raw[0]>>4 == 6 {
 		layerType = layers.LayerTypeIPv6
 	}
 	packet := gopacket.NewPacket(raw, layerType, gopacket.DecodeOptions{Lazy: false, NoCopy: true})
+	switch ip := packet.NetworkLayer().(type) {
+	case *layers.IPv4:
+		srcIP, dstIP = ip.SrcIP, ip.DstIP
+	case *layers.IPv6:
+		srcIP, dstIP = ip.SrcIP, ip.DstIP
+	}
 	if tcpLayer := packet.Layer(layers.LayerTypeTCP); tcpLayer != nil {
-		dstPort = uint16(tcpLayer.(*layers.TCP).DstPort)
-		payload = tcpLayer.(*layers.TCP).Payload
+		tcp = tcpLayer.(*layers.TCP)
+		dstPort = uint16(tcp.DstPort)
+		payload = tcp.Payload
 	} else if udpLayer := packet.Layer(layers.LayerTypeUDP); udpLayer != nil {
 		dstPort = uint16(udpLayer.(*layers.UDP).DstPort)
 		payload = udpLayer.(*layers.UDP).Payload
@@ -172,6 +239,20 @@ func (e *Engine) classify(raw []byte) int {
 
 	if !registered {
 		return nfqueue.NfAccept
+	}
+	if !enableFET && !enableProxy {
+		return nfqueue.NfAccept
+	}
+
+	// 按 TCP 流只检测首个 payload 包；TLS 等正常流量的中段数据不再参与 FET。
+	if tcp != nil {
+		if srcIP == nil || dstIP == nil {
+			return nfqueue.NfAccept
+		}
+		key := makeFlowKey(srcIP, uint16(tcp.SrcPort), dstIP, dstPort)
+		if !e.tcpFlowShouldAnalyze(key, tcp.Seq, tcp.SYN && !tcp.ACK, len(payload)) {
+			return nfqueue.NfAccept
+		}
 	}
 	if len(payload) == 0 {
 		return nfqueue.NfAccept
@@ -209,4 +290,72 @@ func (e *Engine) classify(raw []byte) int {
 	}
 
 	return nfqueue.NfAccept
+}
+
+// makeFlowKey 构造规范化流 key（IPv4 以 IPv4-mapped IPv6 形式存储）。
+func makeFlowKey(srcIP net.IP, srcPort uint16, dstIP net.IP, dstPort uint16) flowKey {
+	var k flowKey
+	if v := srcIP.To16(); v != nil {
+		copy(k.srcIP[:], v)
+	}
+	if v := dstIP.To16(); v != nil {
+		copy(k.dstIP[:], v)
+	}
+	k.srcPort = srcPort
+	k.dstPort = dstPort
+	return k
+}
+
+// tcpFlowShouldAnalyze 判断该 TCP 包是否是当前流的首个 payload 包。
+// 只有满足「观察到客户端 SYN」且「序列号等于 ISN+1」时才返回 true；
+// 未观察到 SYN 的连接（规则中途启用/连接已建立）直接跳过检测。
+func (e *Engine) tcpFlowShouldAnalyze(key flowKey, seq uint32, syn bool, payloadLen int) bool {
+	e.flowMu.Lock()
+	defer e.flowMu.Unlock()
+
+	now := time.Now()
+	st, ok := e.flows[key]
+
+	if syn {
+		// 每个 SYN 都视为（重新）建立连接：端口复用后同一 4 元组会再次收到 SYN。
+		// 握手前的 SYN 重传使用相同 ISN，重复覆盖不会造成误判。
+		if !ok && !e.ensureFlowCapacityLocked() {
+			return false
+		}
+		st = &flowState{expectSeq: seq + 1, waiting: true, lastSeen: now}
+		e.flows[key] = st
+		// TCP Fast Open：SYN 携带数据时，payload 从 seq+1 开始
+		if payloadLen > 0 {
+			st.waiting = false
+			return true
+		}
+		return false
+	}
+
+	if !ok {
+		// 没有见过 SYN：可能是规则启用前已建立的连接，或乱序到达的后续包。
+		// 标记为不检测，避免把 TLS record 中段误判为 FET。
+		if !e.ensureFlowCapacityLocked() {
+			return false
+		}
+		e.flows[key] = &flowState{waiting: false, lastSeen: now}
+		return false
+	}
+
+	st.lastSeen = now
+	if !st.waiting || payloadLen == 0 {
+		return false
+	}
+	if seq != st.expectSeq {
+		// 乱序/重传：等待真正的首包，不分析当前段。
+		return false
+	}
+	st.waiting = false
+	return true
+}
+
+// ensureFlowCapacityLocked 判断流表是否还能容纳新条目（调用方需持有 flowMu）。
+// 达到上限后不再记录新流：这些连接跳过检测，由 TTL 回收后再逐步恢复。
+func (e *Engine) ensureFlowCapacityLocked() bool {
+	return len(e.flows) < maxFlowEntries
 }
