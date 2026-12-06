@@ -364,12 +364,10 @@ func CreateBlockedCIDR(c *gin.Context) {
 	if req.Source == "" {
 		req.Source = "manual"
 	}
-	cidr := strings.TrimSpace(req.CIDR)
-	if _, _, err := net.ParseCIDR(cidr); err != nil {
-		if ip := net.ParseIP(cidr); ip == nil {
-			response.Error(c, http.StatusBadRequest, "无效的 CIDR 或 IP 地址")
-			return
-		}
+	cidrs, err := parseBlockedCIDRs(req.CIDR)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
 	}
 	direction, protocol, ports, err := normalizeBlockedRule(req.Direction, req.Protocol, req.Ports)
 	if err != nil {
@@ -386,22 +384,28 @@ func CreateBlockedCIDR(c *gin.Context) {
 		response.Error(c, http.StatusInternalServerError, "读取封锁名单失败: "+err.Error())
 		return
 	}
-	row := models.BlockedCIDR{
-		ID:        nextBlockedCIDRID(rows),
-		CIDR:      cidr,
-		Direction: direction,
-		Protocol:  protocol,
-		Ports:     ports,
-		Source:    req.Source,
-		Comment:   req.Comment,
+	nextID := nextBlockedCIDRID(rows)
+	var added []models.BlockedCIDR
+	for _, cidr := range cidrs {
+		row := models.BlockedCIDR{
+			ID:        nextID,
+			CIDR:      cidr,
+			Direction: direction,
+			Protocol:  protocol,
+			Ports:     ports,
+			Source:    req.Source,
+			Comment:   req.Comment,
+		}
+		nextID++
+		rows = append(rows, row)
+		added = append(added, row)
 	}
-	rows = append(rows, row)
 	if err := fw.SaveBlockedCIDRs(rows); err != nil {
 		response.Error(c, http.StatusInternalServerError, "创建失败: "+err.Error())
 		return
 	}
 	fw.ReloadBlockedCIDRs()
-	response.Success(c, row)
+	response.Success(c, added)
 }
 
 // UpdateBlockedCIDR PUT /api/admin/firewall/blocked-cidrs/:id
@@ -446,15 +450,16 @@ func UpdateBlockedCIDR(c *gin.Context) {
 	}
 	row := &rows[idx]
 
-	cidr := row.CIDR
+	var cidrs []string
 	if req.CIDR != nil {
-		cidr = strings.TrimSpace(*req.CIDR)
-	}
-	if _, _, err := net.ParseCIDR(cidr); err != nil {
-		if ip := net.ParseIP(cidr); ip == nil {
-			response.Error(c, http.StatusBadRequest, "无效的 CIDR 或 IP 地址")
+		parsed, perr := parseBlockedCIDRs(*req.CIDR)
+		if perr != nil {
+			response.Error(c, http.StatusBadRequest, perr.Error())
 			return
 		}
+		cidrs = parsed
+	} else {
+		cidrs = []string{row.CIDR}
 	}
 	direction, protocol, ports, err := normalizeBlockedRule(
 		derefString(req.Direction, row.Direction),
@@ -465,15 +470,36 @@ func UpdateBlockedCIDR(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	row.CIDR = cidr
+	source := row.Source
+	if req.Source != nil {
+		source = *req.Source
+	}
+	comment := row.Comment
+	if req.Comment != nil {
+		comment = *req.Comment
+	}
+
+	row.CIDR = cidrs[0]
 	row.Direction = direction
 	row.Protocol = protocol
 	row.Ports = ports
-	if req.Source != nil {
-		row.Source = *req.Source
-	}
-	if req.Comment != nil {
-		row.Comment = *req.Comment
+	row.Source = source
+	row.Comment = comment
+
+	if len(cidrs) > 1 {
+		nextID := nextBlockedCIDRID(rows)
+		for _, cidr := range cidrs[1:] {
+			rows = append(rows, models.BlockedCIDR{
+				ID:        nextID,
+				CIDR:      cidr,
+				Direction: direction,
+				Protocol:  protocol,
+				Ports:     ports,
+				Source:    source,
+				Comment:   comment,
+			})
+			nextID++
+		}
 	}
 	if err := fw.SaveBlockedCIDRs(rows); err != nil {
 		response.Error(c, http.StatusInternalServerError, "更新失败: "+err.Error())
@@ -727,6 +753,34 @@ func normalizeBlockedRule(direction, protocol, ports string) (string, string, st
 		return direction, protocol, "all", nil
 	}
 	return direction, protocol, strings.Join(normalized, ","), nil
+}
+
+// parseBlockedCIDRs 解析多行 CIDR 输入（支持换行、逗号、分号分隔）并校验。
+func parseBlockedCIDRs(raw string) ([]string, error) {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ',' || r == ';'
+	}) {
+		cidr := strings.TrimSpace(part)
+		if cidr == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(cidr); err != nil {
+			if ip := net.ParseIP(cidr); ip == nil {
+				return nil, fmt.Errorf("无效的 CIDR 或 IP 地址: %s", cidr)
+			}
+		}
+		if _, ok := seen[cidr]; ok {
+			continue
+		}
+		seen[cidr] = struct{}{}
+		out = append(out, cidr)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("至少填写一个 CIDR")
+	}
+	return out, nil
 }
 
 // normalizeHijackCIDRs 校验劫持 CIDR（仅 IPv4）并规范化为 JSON 数组。
