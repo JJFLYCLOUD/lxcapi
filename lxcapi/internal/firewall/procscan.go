@@ -70,7 +70,8 @@ func (m *Manager) stopProcessScanLoop() {
 //  3. 交给 ApplyProcessBlock 更新 nftables pblock 集合
 func (m *Manager) scanProcessesOnce() {
 	m.mu.RLock()
-	enabled := m.settings.EnableProcessBlock
+	enableV4 := m.settings.EnableProcessBlockV4
+	enableV6 := m.settings.EnableProcessBlockV6
 	names := m.settings.BlockProcessNames
 	running := m.running
 	m.mu.RUnlock()
@@ -80,8 +81,8 @@ func (m *Manager) scanProcessesOnce() {
 	}
 
 	patterns := splitProcessNames(names)
-	if !enabled || len(patterns) == 0 {
-		// 关闭时清空封锁状态，让容器恢复访问
+	if (!enableV4 && !enableV6) || len(patterns) == 0 {
+		// 两个地址族都关闭时清空封锁状态，让容器恢复访问
 		m.ApplyProcessBlock(map[string]ProcessBlockContEntry{})
 		return
 	}
@@ -93,12 +94,24 @@ func (m *Manager) scanProcessesOnce() {
 			continue
 		}
 		v4, v6 := fetchInstanceIPs(name)
+		v4, v6 = filterProcessIPs(v4, v6, enableV4, enableV6)
 		if v4 == "" && v6 == "" {
 			continue
 		}
 		active[name] = ProcessBlockContEntry{V4: v4, V6: v6}
 	}
 	m.ApplyProcessBlock(active)
+}
+
+// filterProcessIPs 根据 IPv4/IPv6 开关过滤容器地址，未启用的地址族返回空。
+func filterProcessIPs(v4, v6 string, enableV4, enableV6 bool) (string, string) {
+	if !enableV4 {
+		v4 = ""
+	}
+	if !enableV6 {
+		v6 = ""
+	}
+	return v4, v6
 }
 
 // scanContainerProcesses 扫描 /proc 一次，返回「容器名 → 进程命令行列表」。

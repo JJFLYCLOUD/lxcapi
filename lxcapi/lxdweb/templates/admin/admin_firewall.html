@@ -123,14 +123,24 @@
                             <input type="checkbox" id="toggleProxyBlock" class="toggle toggle-sm toggle-warning"
                                 onchange="saveSetting('enable_proxy_block', this.checked, this)">
                         </div>
-                        <!-- 进程检测封锁 -->
+                        <!-- 进程检测封锁（IPv4 / IPv6 独立） -->
                         <div class="flex items-center justify-between">
                             <div>
                                 <div class="text-sm font-medium text-gray-700">进程检测封锁</div>
-                                <div class="text-xs text-gray-400">容器内发现目标进程则封锁其中国 IP 访问</div>
+                                <div class="text-xs text-gray-400">命中目标进程后，按所选地址族封锁该容器的中国 IP 访问</div>
                             </div>
-                            <input type="checkbox" id="toggleProcessBlock" class="toggle toggle-sm toggle-error"
-                                onchange="saveSetting('enable_process_block', this.checked, this); $('#processBlockNamesRow').toggleClass('hidden', !this.checked)">
+                            <div class="flex items-center gap-4">
+                                <label class="flex items-center gap-1 cursor-pointer">
+                                    <span class="text-xs text-gray-500">IPv4</span>
+                                    <input type="checkbox" id="toggleProcessBlockV4" class="toggle toggle-sm toggle-error"
+                                        onchange="saveSetting('enable_process_block_v4', this.checked, this); updateProcessBlockNamesRow()">
+                                </label>
+                                <label class="flex items-center gap-1 cursor-pointer">
+                                    <span class="text-xs text-gray-500">IPv6</span>
+                                    <input type="checkbox" id="toggleProcessBlockV6" class="toggle toggle-sm toggle-error"
+                                        onchange="saveSetting('enable_process_block_v6', this.checked, this); updateProcessBlockNamesRow()">
+                                </label>
+                            </div>
                         </div>
                     </div>
                     <!-- 进程名 / 检测频率（仅在进程检测开启时显示） -->
@@ -406,17 +416,19 @@ function loadFirewallSettings() {
         $('#toggleFETV4').prop('checked', s.enable_fet_v4);
         $('#toggleFETV6').prop('checked', s.enable_fet_v6);
         $('#toggleProxyBlock').prop('checked', s.enable_proxy_block);
-        $('#toggleProcessBlock').prop('checked', s.enable_process_block);
+        $('#toggleProcessBlockV4').prop('checked', s.enable_process_block_v4);
+        $('#toggleProcessBlockV6').prop('checked', s.enable_process_block_v6);
         $('#inputBlockMinutes').val(s.fet_block_minutes || 2);
         $('#inputProcessNames').val(s.block_process_names || '');
         $('#inputProcessInterval').val(s.process_scan_interval || 60);
-        // 进程名行显示/隐藏
-        if (s.enable_process_block) {
-            $('#processBlockNamesRow').removeClass('hidden');
-        } else {
-            $('#processBlockNamesRow').addClass('hidden');
-        }
+        updateProcessBlockNamesRow();
     });
+}
+
+// 只要 IPv4/IPv6 任一进程检测开关开启，就显示进程名与频率设置。
+function updateProcessBlockNamesRow() {
+    const enabled = $('#toggleProcessBlockV4').is(':checked') || $('#toggleProcessBlockV6').is(':checked');
+    $('#processBlockNamesRow').toggleClass('hidden', !enabled);
 }
 
 function saveSetting(key, value, el) {

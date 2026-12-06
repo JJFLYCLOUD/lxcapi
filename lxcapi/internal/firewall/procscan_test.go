@@ -38,6 +38,28 @@ func TestNormalizeCmdline(t *testing.T) {
 	}
 }
 
+func TestFilterProcessIPs(t *testing.T) {
+	tests := []struct {
+		name               string
+		v4, v6             string
+		enableV4, enableV6 bool
+		wantV4, wantV6     string
+	}{
+		{"both enabled", "1.2.3.4", "2001:db8::1", true, true, "1.2.3.4", "2001:db8::1"},
+		{"v4 only", "1.2.3.4", "2001:db8::1", true, false, "1.2.3.4", ""},
+		{"v6 only", "1.2.3.4", "2001:db8::1", false, true, "", "2001:db8::1"},
+		{"both disabled", "1.2.3.4", "2001:db8::1", false, false, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v4, v6 := filterProcessIPs(tt.v4, tt.v6, tt.enableV4, tt.enableV6)
+			if v4 != tt.wantV4 || v6 != tt.wantV6 {
+				t.Fatalf("got v4=%q v6=%q, want v4=%q v6=%q", v4, v6, tt.wantV4, tt.wantV6)
+			}
+		})
+	}
+}
+
 func TestMatchProcessCmdline(t *testing.T) {
 	patterns := splitProcessNames("xrayr|v2bx|v2node|soga|heka|board-node|arinode|oxrift|/opt/custom-bin")
 

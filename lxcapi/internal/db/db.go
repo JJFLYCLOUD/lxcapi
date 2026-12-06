@@ -89,9 +89,38 @@ func Init() error {
 		return err
 	}
 
+	// 旧的 enable_process_block 单开关迁移为 IPv4/IPv6 独立开关。
+	migrateProcessBlockFamily()
 	migrateLockedToTrafficOver()
 	dropLegacyColumns()
 	return nil
+}
+
+// migrateProcessBlockFamily 把旧的单开关 enable_process_block 迁移为
+// enable_process_block_v4 / enable_process_block_v6。幂等：
+// 迁移后旧字段会被置回 false，因此不会重复覆盖用户后来的配置。
+func migrateProcessBlockFamily() {
+	if !DB.Migrator().HasTable(&models.FirewallSettings{}) {
+		return
+	}
+	var s models.FirewallSettings
+	if err := DB.First(&s).Error; err != nil {
+		return
+	}
+	if !s.EnableProcessBlock {
+		return
+	}
+
+	updates := map[string]interface{}{"enable_process_block": false}
+	// 只有两个新开关都未设置时才认为是旧配置，迁移为双栈开启；
+	// 否则说明新字段已经被使用过，只清理旧字段。
+	if !s.EnableProcessBlockV4 && !s.EnableProcessBlockV6 {
+		updates["enable_process_block_v4"] = true
+		updates["enable_process_block_v6"] = true
+	}
+	if err := DB.Model(&models.FirewallSettings{}).Where("id = ?", s.ID).Updates(updates).Error; err != nil {
+		fmt.Printf("迁移进程封锁地址族开关失败: %v\n", err)
+	}
 }
 
 // migrateLegacyTrafficUsage 将旧版 traffic_usage 文本列（如 "1.2345"）转为原生数值列。

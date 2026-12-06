@@ -98,6 +98,51 @@ func TestEnsurePartial(t *testing.T) {
 	}
 }
 
+func TestMigrateProcessBlockFamilyLegacy(t *testing.T) {
+	gdb := openTemp(t, oldSchema)
+	DB = gdb
+	ensureFirewallSettings()
+	if err := gdb.Exec("INSERT INTO firewall_settings (id, enable_process_block) VALUES (1, 1)").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	migrateProcessBlockFamily()
+	migrateProcessBlockFamily() // 幂等
+
+	var s models.FirewallSettings
+	if err := gdb.First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !s.EnableProcessBlockV4 || !s.EnableProcessBlockV6 {
+		t.Fatalf("旧开关未迁移为双栈: v4=%v v6=%v", s.EnableProcessBlockV4, s.EnableProcessBlockV6)
+	}
+	if s.EnableProcessBlock {
+		t.Fatal("迁移后旧字段应被清理")
+	}
+}
+
+func TestMigrateProcessBlockFamilyKeepsExplicitValues(t *testing.T) {
+	gdb := openTemp(t, oldSchema)
+	DB = gdb
+	ensureFirewallSettings()
+	if err := gdb.Exec("INSERT INTO firewall_settings (id, enable_process_block, enable_process_block_v4, enable_process_block_v6) VALUES (1, 1, 1, 0)").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	migrateProcessBlockFamily()
+
+	var s models.FirewallSettings
+	if err := gdb.First(&s).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !s.EnableProcessBlockV4 || s.EnableProcessBlockV6 {
+		t.Fatalf("不应覆盖已有地址族配置: v4=%v v6=%v", s.EnableProcessBlockV4, s.EnableProcessBlockV6)
+	}
+	if s.EnableProcessBlock {
+		t.Fatal("迁移后旧字段应被清理")
+	}
+}
+
 func TestEnsureFreshTable(t *testing.T) {
 	gdb := openTemp(t, "")
 	DB = gdb
