@@ -547,6 +547,22 @@ func DeleteBlockedCIDR(c *gin.Context) {
 	response.Success(c, nil)
 }
 
+// ClearBlockedCIDRs DELETE /api/admin/firewall/blocked-cidrs
+// 清空全部手动封锁规则。
+func ClearBlockedCIDRs(c *gin.Context) {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	if err := fw.SaveBlockedCIDRs([]models.BlockedCIDR{}); err != nil {
+		response.Error(c, http.StatusInternalServerError, "清空失败: "+err.Error())
+		return
+	}
+	fw.ReloadBlockedCIDRs()
+	response.Success(c, nil)
+}
+
 // GetChnCurrentURLs GET /api/admin/firewall/chnroutes/current-urls
 // 返回当前生效的 chnroutes2 更新源 URL。
 func GetChnCurrentURLs(c *gin.Context) {

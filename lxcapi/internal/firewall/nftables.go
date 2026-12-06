@@ -231,6 +231,19 @@ func AddTProxyEgressRule(bridgeIface string) error {
 		return fmt.Errorf("nft 添加 TPROXY 放行规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
+	// QUIC/HTTP3 走 UDP 443，无法被 TPROXY 分流；对劫持范围内的目标
+	// 直接丢弃 UDP 443，迫使客户端回退到 TCP/TLS。
+	quicArgs := []string{
+		"add", "rule", "inet", filterTable, "prerouting",
+		"iifname", bridgeIface,
+		"ip", "daddr", "@" + egressHijackSet4,
+		"udp", "dport", "443", "drop",
+	}
+	out, err = exec.Command("nft", quicArgs...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 添加 QUIC 阻断规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
 	// 已建立连接的快速路径：代理 accept() 出来的 socket 带 IP_TRANSPARENT，
 	// 属于该 socket 的后续报文只需打 mark（策略路由仍把包送回本机代理 socket），
 	// 不必再次执行 TPROXY 查找。

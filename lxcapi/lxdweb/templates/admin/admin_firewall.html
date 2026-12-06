@@ -236,10 +236,16 @@
                             手动封锁
                             <span class="badge badge-xs badge-ghost" id="blockedCidrsCount">0</span>
                         </h2>
-                        <button onclick="showCidrModal()" class="btn btn-xs btn-primary gap-1">
-                            <span class="iconify" data-icon="mdi:plus" data-width="13"></span>
-                            新增规则
-                        </button>
+                        <div class="flex items-center gap-2">
+                            <button onclick="clearCidrs()" class="btn btn-xs btn-ghost text-error gap-1">
+                                <span class="iconify" data-icon="mdi:delete-sweep" data-width="13"></span>
+                                清空
+                            </button>
+                            <button onclick="showCidrModal()" class="btn btn-xs btn-primary gap-1">
+                                <span class="iconify" data-icon="mdi:plus" data-width="13"></span>
+                                新增规则
+                            </button>
+                        </div>
                     </div>
                     <div id="blockedCidrsTable">
                         <div class="p-4 text-center text-gray-400 text-sm">加载中…</div>
@@ -681,6 +687,20 @@ function deleteCidr(id) {
         success: function(res) {
             if (res.code === 200) { toast('success', '已删除'); loadBlockedCidrs(); }
             else toast('error', res.message || '删除失败');
+        },
+        error: function() { toast('error', '网络错误'); }
+    });
+}
+
+function clearCidrs() {
+    if (!blockedCidrs.length) { toast('info', '当前没有手动封锁规则'); return; }
+    if (!confirm('确认清空全部手动封锁规则？此操作不可撤销。')) return;
+    $.ajax({
+        url: '/api/admin/firewall/blocked-cidrs',
+        method: 'DELETE',
+        success: function(res) {
+            if (res.code === 200) { toast('success', '已清空'); loadBlockedCidrs(); }
+            else toast('error', res.message || '清空失败');
         },
         error: function() { toast('error', '网络错误'); }
     });
