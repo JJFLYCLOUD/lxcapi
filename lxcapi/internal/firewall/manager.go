@@ -603,6 +603,9 @@ func SyncCNIPSet(cidrs []string) error {
 	if len(v4) == 0 && len(v6) == 0 {
 		return fmt.Errorf("CNIP 数据为空或全部非法，跳过更新")
 	}
+	// 合并相邻/重叠 CIDR 为区间，避免 interval 集合报 File exists。
+	v4 = compactToRanges(v4)
+	v6 = compactToRanges(v6)
 	if len(v4) > 0 {
 		if err := syncCNIPFamily(cnipSet4, v4); err != nil {
 			return err

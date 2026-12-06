@@ -1,9 +1,13 @@
 package firewall
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math/big"
 	"net"
+	"net/netip"
 	"os/exec"
+	"sort"
 	"strings"
 
 	"lxcapi/pkg/logger"
@@ -405,6 +409,98 @@ func splitValidBlockEntries(items []string) (v4, v6 []string, invalid int) {
 	return v4, v6, invalid
 }
 
+// ipRange 表示一个地址区间（闭区间）。
+type ipRange struct {
+	start *big.Int
+	end   *big.Int
+	v6    bool
+}
+
+// compactToRanges 将 CIDR/IP 列表合并为互不重叠、互不相邻的地址区间。
+// nft interval 集合在没有 auto-merge 时会拒绝相邻/重叠元素并报 File exists，
+// 因此在写入前统一做区间合并，输出 "a-b" 或单个地址。
+func compactToRanges(items []string) []string {
+	ranges := make([]ipRange, 0, len(items))
+	for _, raw := range items {
+		var p netip.Prefix
+		if parsed, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+			p = parsed.Masked()
+		} else if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+			p = netip.PrefixFrom(addr, addr.BitLen())
+		} else {
+			continue
+		}
+
+		v6 := p.Addr().Is6()
+		bits := 32
+		if v6 {
+			bits = 128
+		}
+		start := addrToInt(p.Addr(), v6)
+		hostBits := bits - p.Bits()
+		size := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
+		end := new(big.Int).Sub(new(big.Int).Add(start, size), big.NewInt(1))
+		ranges = append(ranges, ipRange{start: start, end: end, v6: v6})
+	}
+
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].v6 != ranges[j].v6 {
+			return !ranges[i].v6 // IPv4 在前
+		}
+		return ranges[i].start.Cmp(ranges[j].start) < 0
+	})
+
+	merged := make([]ipRange, 0, len(ranges))
+	one := big.NewInt(1)
+	for _, r := range ranges {
+		if len(merged) > 0 {
+			last := &merged[len(merged)-1]
+			if last.v6 == r.v6 {
+				limit := new(big.Int).Add(last.end, one)
+				if r.start.Cmp(limit) <= 0 { // 重叠或相邻
+					if r.end.Cmp(last.end) > 0 {
+						last.end = r.end
+					}
+					continue
+				}
+			}
+		}
+		merged = append(merged, r)
+	}
+
+	out := make([]string, 0, len(merged))
+	for _, r := range merged {
+		start := intToAddr(r.start, r.v6).String()
+		end := intToAddr(r.end, r.v6).String()
+		if start == end {
+			out = append(out, start)
+		} else {
+			out = append(out, start+"-"+end)
+		}
+	}
+	return out
+}
+
+func addrToInt(a netip.Addr, v6 bool) *big.Int {
+	if v6 {
+		b := a.As16()
+		return new(big.Int).SetBytes(b[:])
+	}
+	b := a.As4()
+	return new(big.Int).SetUint64(uint64(binary.BigEndian.Uint32(b[:])))
+}
+
+func intToAddr(x *big.Int, v6 bool) netip.Addr {
+	if v6 {
+		var b [16]byte
+		x.FillBytes(b[:])
+		return netip.AddrFrom16(b)
+	}
+	var b [4]byte
+	x.FillBytes(b[:])
+	return netip.AddrFrom4(b)
+}
+
 // SyncBlockedCIDRs 用给定 CIDR 列表整体重建 blocked4/blocked6 集合内容。
 // 会先过滤非法条目；若名单非空但没有任何有效条目，则保留现有规则不动。
 func SyncBlockedCIDRs(cidrs []string) error {
@@ -415,6 +511,9 @@ func SyncBlockedCIDRs(cidrs []string) error {
 	if invalid > 0 {
 		logger.Warn("防火墙: 忽略 %d 条非法封锁名单条目", invalid)
 	}
+	// 合并相邻/重叠区间，避免 interval 集合报 File exists。
+	v4 = compactToRanges(v4)
+	v6 = compactToRanges(v6)
 
 	exec.Command("nft", "flush", "set", "inet", filterTable, blockedSet4).Run()
 	exec.Command("nft", "flush", "set", "inet", filterTable, blockedSet6).Run()
