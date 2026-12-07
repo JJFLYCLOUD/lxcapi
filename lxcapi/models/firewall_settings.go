@@ -24,22 +24,23 @@ type FirewallSettings struct {
 	ID uint `gorm:"primaryKey"`
 
 	// ---- 运行时 / API 字段（不直接映射数据库列）----
-	Enable               bool   `gorm:"-" json:"enable"`                  // 防火墙总开关
-	EnableEgress         bool   `gorm:"-" json:"enable_egress"`           // 启用出站域名分流（TPROXY）
-	EnableFETV4          bool   `gorm:"-" json:"enable_fet_v4"`           // IPv4 映射端口 FET 检测
-	EnableFETV6          bool   `gorm:"-" json:"enable_fet_v6"`           // IPv6 映射端口 FET 检测
-	FETBypassMinutes     int    `gorm:"-" json:"fet_bypass_minutes"`      // FET 拉黑/白名单冷却时长（分钟）
-	EnableProxyBlock     bool   `gorm:"-" json:"enable_proxy_block"`      // 屏蔽 SOCKS/HTTP 代理
-	EnableProcessBlock   bool   `gorm:"-" json:"-"`                       // 旧兼容字段，不持久化
-	EnableProcessBlockV4 bool   `gorm:"-" json:"enable_process_block_v4"` // 进程检测封锁 IPv4
-	EnableProcessBlockV6 bool   `gorm:"-" json:"enable_process_block_v6"` // 进程检测封锁 IPv6
-	BlockProcessNames    string `gorm:"-" json:"block_process_names"`     // 竖线分隔的进程名
-	ProcessScanInterval  int    `gorm:"-" json:"process_scan_interval"`   // 扫描间隔（秒）
-	DomainRoutesJSON     string `gorm:"-" json:"-"`                       // 域名路由 JSON 数组
-	BlockedCIDRsJSON     string `gorm:"-" json:"-"`                       // 手动封锁 CIDR JSON 数组
-	DNSBlacklist         string `gorm:"-" json:"-"`                       // 每行一个域名
-	CNIPV4URL            string `gorm:"-" json:"-"`                       // CNIP IPv4 源 URL
-	CNIPV6URL            string `gorm:"-" json:"-"`                       // CNIP IPv6 源 URL
+	Enable               bool     `gorm:"-" json:"enable"`                  // 防火墙总开关
+	EnableEgress         bool     `gorm:"-" json:"enable_egress"`           // 启用出站域名分流（TPROXY）
+	EnableFETV4          bool     `gorm:"-" json:"enable_fet_v4"`           // IPv4 映射端口 FET 检测
+	EnableFETV6          bool     `gorm:"-" json:"enable_fet_v6"`           // IPv6 映射端口 FET 检测
+	FETBypassMinutes     int      `gorm:"-" json:"fet_bypass_minutes"`      // FET 拉黑/白名单冷却时长（分钟）
+	EnableProxyBlock     bool     `gorm:"-" json:"enable_proxy_block"`      // 屏蔽 SOCKS/HTTP 代理
+	EnableProcessBlock   bool     `gorm:"-" json:"-"`                       // 旧兼容字段，不持久化
+	EnableProcessBlockV4 bool     `gorm:"-" json:"enable_process_block_v4"` // 进程检测封锁 IPv4
+	EnableProcessBlockV6 bool     `gorm:"-" json:"enable_process_block_v6"` // 进程检测封锁 IPv6
+	BlockProcessNames    string   `gorm:"-" json:"block_process_names"`     // 竖线分隔的进程名
+	ProcessScanInterval  int      `gorm:"-" json:"process_scan_interval"`   // 扫描间隔（秒）
+	DomainRoutesJSON     string   `gorm:"-" json:"-"`                       // 域名路由 JSON 数组
+	EgressBypass         []string `gorm:"-" json:"-"`                       // 出站分流容器白名单（容器名）
+	BlockedCIDRsJSON     string   `gorm:"-" json:"-"`                       // 手动封锁 CIDR JSON 数组
+	DNSBlacklist         string   `gorm:"-" json:"-"`                       // 每行一个域名
+	CNIPV4URL            string   `gorm:"-" json:"-"`                       // CNIP IPv4 源 URL
+	CNIPV6URL            string   `gorm:"-" json:"-"`                       // CNIP IPv6 源 URL
 
 	// ---- 数据库 JSON 列 ----
 	Basic        string `gorm:"column:basic;type:text" json:"-"`
@@ -78,6 +79,7 @@ type firewallProcessBlockConfig struct {
 type firewallRouteConfig struct {
 	Enable bool            `json:"enable"`
 	Rules  json.RawMessage `json:"rules"`
+	Bypass []string        `json:"bypass"`
 }
 
 type firewallManualBlockConfig struct {
@@ -121,6 +123,10 @@ func (s *FirewallSettings) packJSON() error {
 
 	routeRules := rawJSONArray(s.DomainRoutesJSON)
 	blockRules := rawJSONArray(s.BlockedCIDRsJSON)
+	bypass := s.EgressBypass
+	if bypass == nil {
+		bypass = []string{}
+	}
 
 	values := []struct {
 		dst   *string
@@ -135,7 +141,7 @@ func (s *FirewallSettings) packJSON() error {
 			Names:        s.BlockProcessNames,
 			ScanInterval: s.ProcessScanInterval,
 		}},
-		{&s.Route, firewallRouteConfig{Enable: s.EnableEgress, Rules: routeRules}},
+		{&s.Route, firewallRouteConfig{Enable: s.EnableEgress, Rules: routeRules, Bypass: bypass}},
 		{&s.ManualBlock, firewallManualBlockConfig{Rules: blockRules}},
 		{&s.DNS, firewallDNSConfig{Blacklist: splitLines(s.DNSBlacklist)}},
 		{&s.CNIP, firewallCNIPConfig{V4URL: s.CNIPV4URL, V6URL: s.CNIPV6URL}},
@@ -164,6 +170,7 @@ func (s *FirewallSettings) unpackJSON() error {
 	s.BlockProcessNames = DefaultBlockProcessNames
 	s.ProcessScanInterval = defaultProcessScanInterval
 	s.DomainRoutesJSON = "[]"
+	s.EgressBypass = []string{}
 	s.BlockedCIDRsJSON = "[]"
 	s.DNSBlacklist = ""
 	s.CNIPV4URL = ""
@@ -221,6 +228,9 @@ func (s *FirewallSettings) unpackJSON() error {
 		}
 		s.EnableEgress = c.Enable
 		s.DomainRoutesJSON = rawJSONString(c.Rules)
+		if c.Bypass != nil {
+			s.EgressBypass = c.Bypass
+		}
 	}
 
 	if raw := strings.TrimSpace(s.ManualBlock); raw != "" {

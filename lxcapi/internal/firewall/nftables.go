@@ -59,6 +59,9 @@ func InitNftFilterTable() error {
 	if err := InitEgressHijackSet(); err != nil {
 		logger.Warn("防火墙: 出站劫持集合创建失败: %v", err)
 	}
+	if err := InitEgressBypassSet(); err != nil {
+		logger.Warn("防火墙: 出站白名单集合创建失败: %v", err)
+	}
 	logger.OK("nftables 防火墙表 %s 初始化完成", filterTable)
 	return nil
 }
@@ -185,6 +188,54 @@ func SyncEgressHijackCIDRs(cidrs []string) error {
 	return nil
 }
 
+// InitEgressBypassSet 创建出站白名单集合（源容器 IP，IPv4）。
+func InitEgressBypassSet() error {
+	args := []string{"add", "set", "inet", filterTable, egressBypassSet4,
+		"{", "type", "ipv4_addr", ";", "flags", "interval", ";", "auto-merge", ";", "}"}
+	out, err := exec.Command("nft", args...).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "File exists") {
+			return fmt.Errorf("nft %v 失败: %v (%s)", args, err, msg)
+		}
+	}
+	return nil
+}
+
+// SyncEgressBypassIPs 用给定容器 IPv4 列表重建出站白名单集合。
+func SyncEgressBypassIPs(ips []string) error {
+	var v4 []string
+	seen := make(map[string]struct{}, len(ips))
+	for _, raw := range ips {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		ip := net.ParseIP(raw)
+		if ip == nil || ip.To4() == nil {
+			logger.Warn("防火墙: 忽略无效的出站白名单容器 IP: %s", raw)
+			continue
+		}
+		ipStr := ip.To4().String()
+		if _, ok := seen[ipStr]; ok {
+			continue
+		}
+		seen[ipStr] = struct{}{}
+		v4 = append(v4, ipStr)
+	}
+
+	m := GlobalManager
+	if m != nil {
+		m.rulesMu.Lock()
+		defer m.rulesMu.Unlock()
+	}
+	if err := replaceSetElements(egressBypassSet4, v4); err != nil {
+		return err
+	}
+	logger.Info("防火墙: 出站白名单容器 IP 已同步 (%d 条)", len(v4))
+	return nil
+}
+
 // AddTProxyEgressRule 在 lxcfilter prerouting 添加 TPROXY 规则，
 // 将容器出站 TCP 流量重定向到本机 TproxyPort，并打上 tproxyMark。
 // bridgeIface 是 LXC bridge 网卡名称（如 incusbr0）。
@@ -229,6 +280,18 @@ func AddTProxyEgressRule(bridgeIface string) error {
 	out, err = exec.Command("nft", fibArgs...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("nft 添加 TPROXY 放行规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	// 容器白名单：源 IP（容器 private_ip）命中则直接放行，
+	// 不进入 QUIC 阻断和 TPROXY。
+	bypassArgs := []string{
+		"add", "rule", "inet", filterTable, "prerouting",
+		"iifname", bridgeIface,
+		"ip", "saddr", "@" + egressBypassSet4, "accept",
+	}
+	out, err = exec.Command("nft", bypassArgs...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft 添加出站白名单放行规则失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	// QUIC/HTTP3 走 UDP 443，无法被 TPROXY 分流；对劫持范围内的目标
@@ -363,6 +426,9 @@ const (
 
 	// 出站 TPROXY 劫持范围：只有目标 IPv4 在此集合内才进入代理
 	egressHijackSet4 = "egress_hijack4"
+
+	// 出站白名单：源 IP（容器 private_ip）在此集合内直接放行，不进入 TPROXY
+	egressBypassSet4 = "egress_bypass4"
 
 	// DNS 劫持链：把容器 DNS 查询重定向到 bridge 上的 Incus dnsmasq
 	dnsHijackChain = "dnshijack"

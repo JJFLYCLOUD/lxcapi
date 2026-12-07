@@ -3,11 +3,13 @@ package firewall
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 
 	"lxcapi/internal/db"
 	"lxcapi/models"
+	"lxcapi/pkg/logger"
 )
 
 // GetDomainRoutes 从单行配置中读取域名路由（包含禁用项）。
@@ -46,6 +48,108 @@ func (m *Manager) SaveDomainRoutes(routes []models.DomainRoute) error {
 	return m.updateJSONConfig(func(s *models.FirewallSettings) {
 		s.DomainRoutesJSON = string(data)
 	})
+}
+
+// GetEgressBypass 返回出站域名分流的容器白名单（容器名）。
+func (m *Manager) GetEgressBypass() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, len(m.settings.EgressBypass))
+	copy(out, m.settings.EgressBypass)
+	return out
+}
+
+// SaveEgressBypass 校验容器名、解析 containers.private_ip 并保存白名单。
+// 仅在保存时解析一次 IP，运行中的防火墙会立即同步 nftables 集合。
+func (m *Manager) SaveEgressBypass(names []string) (map[string]string, error) {
+	names = normalizeContainerNames(names)
+	ips, resolved, err := m.resolveEgressBypassIPs(names, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.updateJSONConfig(func(s *models.FirewallSettings) {
+		s.EgressBypass = names
+	}); err != nil {
+		return nil, err
+	}
+	if m.runningNow() {
+		if err := SyncEgressBypassIPs(ips); err != nil {
+			return resolved, err
+		}
+	}
+	return resolved, nil
+}
+
+// resolveEgressBypassIPs 从 containers 表解析容器 private_ip。
+// strict=true 时，容器不存在或 private_ip 为空会返回错误。
+func (m *Manager) resolveEgressBypassIPs(names []string, strict bool) ([]string, map[string]string, error) {
+	resolved := make(map[string]string, len(names))
+	if len(names) == 0 {
+		return nil, resolved, nil
+	}
+
+	var rows []struct {
+		Name      string `gorm:"column:name"`
+		PrivateIP string `gorm:"column:private_ip"`
+	}
+	if err := db.DB.Model(&models.Container{}).
+		Select("name, private_ip").
+		Where("name IN ?", names).
+		Scan(&rows).Error; err != nil {
+		return nil, nil, fmt.Errorf("查询容器 IP 失败: %w", err)
+	}
+
+	byName := make(map[string]string, len(rows))
+	for _, row := range rows {
+		byName[row.Name] = strings.TrimSpace(row.PrivateIP)
+	}
+
+	var ips []string
+	var missing []string
+	for _, name := range names {
+		ip := byName[name]
+		if ip == "" || net.ParseIP(ip).To4() == nil {
+			missing = append(missing, name)
+			continue
+		}
+		resolved[name] = ip
+		ips = append(ips, ip)
+	}
+
+	if len(missing) > 0 {
+		if strict {
+			return nil, resolved, fmt.Errorf("容器不存在或 private_ip 为空: %s", strings.Join(missing, ", "))
+		}
+		logger.Warn("防火墙: 出站白名单忽略无 IP 的容器: %s", strings.Join(missing, ", "))
+	}
+	return ips, resolved, nil
+}
+
+// ResolveEgressBypass 返回当前白名单容器名到 private_ip 的映射（用于管理面板展示）。
+func (m *Manager) ResolveEgressBypass() map[string]string {
+	_, resolved, err := m.resolveEgressBypassIPs(m.GetEgressBypass(), false)
+	if err != nil {
+		return map[string]string{}
+	}
+	return resolved
+}
+
+// normalizeContainerNames 去空格、去重并保持原顺序。
+func normalizeContainerNames(names []string) []string {
+	out := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out
 }
 
 // GetBlockedCIDRs 从单行配置中读取永久封锁 CIDR。
@@ -153,7 +257,9 @@ func saveSettingsDiff(next *models.FirewallSettings, prev models.FirewallSetting
 		next.ProcessScanInterval != prev.ProcessScanInterval {
 		updates["process_block"] = next.ProcessBlock
 	}
-	if next.EnableEgress != prev.EnableEgress || next.DomainRoutesJSON != prev.DomainRoutesJSON {
+	if next.EnableEgress != prev.EnableEgress ||
+		next.DomainRoutesJSON != prev.DomainRoutesJSON ||
+		!equalStringSlices(next.EgressBypass, prev.EgressBypass) {
 		updates["route"] = next.Route
 	}
 	if next.BlockedCIDRsJSON != prev.BlockedCIDRsJSON {
@@ -172,4 +278,16 @@ func saveSettingsDiff(next *models.FirewallSettings, prev models.FirewallSetting
 		next.ID = 1
 	}
 	return db.DB.Model(&models.FirewallSettings{}).Where("id = ?", next.ID).Updates(updates).Error
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

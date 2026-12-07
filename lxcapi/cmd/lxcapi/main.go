@@ -384,6 +384,8 @@ func main() {
 		adminAPI.POST("/firewall/domain-routes", admin.CreateDomainRoute)
 		adminAPI.PUT("/firewall/domain-routes/:id", admin.UpdateDomainRoute)
 		adminAPI.DELETE("/firewall/domain-routes/:id", admin.DeleteDomainRoute)
+		adminAPI.GET("/firewall/egress-bypass", admin.GetEgressBypass)
+		adminAPI.PUT("/firewall/egress-bypass", admin.PutEgressBypass)
 		adminAPI.GET("/firewall/blocked-cidrs", admin.ListBlockedCIDRs)
 		adminAPI.POST("/firewall/blocked-cidrs", admin.CreateBlockedCIDR)
 		adminAPI.PUT("/firewall/blocked-cidrs/:id", admin.UpdateBlockedCIDR)

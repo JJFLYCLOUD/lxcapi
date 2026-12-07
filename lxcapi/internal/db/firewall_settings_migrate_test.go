@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"gorm.io/driver/sqlite"
@@ -161,6 +162,7 @@ func TestFirewallSettingsJSONRoundTrip(t *testing.T) {
 		BlockProcessNames:    "xray|sing-box",
 		ProcessScanInterval:  30,
 		DomainRoutesJSON:     `[{"id":1,"name":"r1"}]`,
+		EgressBypass:         []string{"container-a", "container-b"},
 		BlockedCIDRsJSON:     `[{"id":1,"cidr":"1.2.3.0/24"}]`,
 		DNSBlacklist:         "a.com\nb.com",
 		CNIPV4URL:            "https://example.com/v4",
@@ -207,6 +209,9 @@ func TestFirewallSettingsJSONRoundTrip(t *testing.T) {
 	}
 	if out.DomainRoutesJSON != in.DomainRoutesJSON {
 		t.Fatalf("DomainRoutesJSON = %q, want %q", out.DomainRoutesJSON, in.DomainRoutesJSON)
+	}
+	if !reflect.DeepEqual(out.EgressBypass, in.EgressBypass) {
+		t.Fatalf("EgressBypass = %v, want %v", out.EgressBypass, in.EgressBypass)
 	}
 	if out.BlockedCIDRsJSON != in.BlockedCIDRsJSON {
 		t.Fatalf("BlockedCIDRsJSON = %q, want %q", out.BlockedCIDRsJSON, in.BlockedCIDRsJSON)

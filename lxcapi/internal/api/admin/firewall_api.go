@@ -330,6 +330,49 @@ func DeleteDomainRoute(c *gin.Context) {
 	response.Success(c, nil)
 }
 
+// GetEgressBypass GET /api/admin/firewall/egress-bypass
+// 返回出站域名分流的容器白名单（容器名）及解析到的 private_ip。
+func GetEgressBypass(c *gin.Context) {
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Success(c, gin.H{"containers": "", "resolved": map[string]string{}})
+		return
+	}
+	names := fw.GetEgressBypass()
+	response.Success(c, gin.H{
+		"containers": strings.Join(names, "\n"),
+		"resolved":   fw.ResolveEgressBypass(),
+	})
+}
+
+// PutEgressBypass PUT /api/admin/firewall/egress-bypass
+// 保存容器名白名单，并在保存时解析一次 containers.private_ip。
+func PutEgressBypass(c *gin.Context) {
+	var req struct {
+		Containers string `json:"containers"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, http.StatusBadRequest, "参数错误: "+err.Error())
+		return
+	}
+	fw := firewall.GlobalManager
+	if fw == nil {
+		response.Error(c, http.StatusServiceUnavailable, "防火墙未初始化")
+		return
+	}
+	names := parseContainerNames(req.Containers)
+	resolved, err := fw.SaveEgressBypass(names)
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	response.Success(c, gin.H{
+		"containers": strings.Join(names, "\n"),
+		"resolved":   resolved,
+		"message":    "已保存配置",
+	})
+}
+
 // --- Blocked CIDRs ---
 
 // ListBlockedCIDRs GET /api/admin/firewall/blocked-cidrs
@@ -721,6 +764,26 @@ func GetProcessBlocks(c *gin.Context) {
 		return
 	}
 	response.Success(c, fw.GetProcessBlockedContainers())
+}
+
+// parseContainerNames 解析每行/逗号/分号分隔的容器名并去重。
+func parseContainerNames(raw string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ',' || r == ';'
+	}) {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out
 }
 
 // normalizeBlockedRule 校验方向、协议和端口，返回规范化值。

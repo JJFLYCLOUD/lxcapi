@@ -480,6 +480,7 @@ func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	current := m.settings
 	m.mu.RUnlock()
 	s.DomainRoutesJSON = current.DomainRoutesJSON
+	s.EgressBypass = current.EgressBypass
 	s.BlockedCIDRsJSON = current.BlockedCIDRsJSON
 	s.DNSBlacklist = current.DNSBlacklist
 	s.CNIPV4URL = current.CNIPV4URL
@@ -591,6 +592,13 @@ func (m *Manager) reloadEgressRoutes() error {
 		router.SetRoutes(routes)
 	}
 	if err := SyncEgressHijackCIDRs(hijackCIDRs); err != nil {
+		return err
+	}
+	bypassIPs, _, err := m.resolveEgressBypassIPs(s.EgressBypass, false)
+	if err != nil {
+		return err
+	}
+	if err := SyncEgressBypassIPs(bypassIPs); err != nil {
 		return err
 	}
 	logger.Info("防火墙: 已加载 %d 条出站域名路由", len(routes))
