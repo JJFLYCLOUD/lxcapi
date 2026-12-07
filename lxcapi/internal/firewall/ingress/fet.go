@@ -7,13 +7,15 @@ import "math/bits"
 // 由 OpenGFW 项目的 analyzer/tcp/fet.go 移植而来。
 //
 // 返回 true 当且仅当数据包通过所有五个指标，即判断为 SS/VMess 等全加密代理协议：
-//   Ex1 – 每字节平均 popcount 在 (3.4, 4.6) 之间（接近随机分布）
-//   Ex2 – 前六字节不全为可打印 ASCII（否则排除）
-//   Ex3 – 可打印 ASCII 字节比例 ≤ 0.5（否则排除）
-//   Ex4 – 最长连续可打印 ASCII 段 ≤ 20（否则排除）
-//   Ex5 – 不以 TLS/HTTP 头部开头（否则排除）
+//
+//	Ex1 – 每字节平均 popcount 在 (3.4, 4.6) 之间（接近随机分布）
+//	Ex2 – 前六字节不全为可打印 ASCII（否则排除）
+//	Ex3 – 可打印 ASCII 字节比例 ≤ 0.5（否则排除）
+//	Ex4 – 最长连续可打印 ASCII 段 ≤ 20（否则排除）
+//	Ex5 – 不以 TLS/HTTP 头部开头（否则排除）
 func IsFET(data []byte) bool {
-	if len(data) == 0 {
+	// 过短的首包不足以稳定判断随机性，且可能绕过 TLS 头识别导致误判。
+	if len(data) < 16 {
 		return false
 	}
 	ex1, ex2, ex3, ex4 := analyzeBytes(data)

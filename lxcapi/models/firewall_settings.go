@@ -12,7 +12,7 @@ import (
 const DefaultBlockProcessNames = "xrayr|v2bx|v2node|soga|heka|board-node|arinode|oxrift"
 
 const (
-	defaultFETBlockMinutes     = 60
+	defaultFETBypassMinutes    = 60
 	defaultProcessScanInterval = 60
 )
 
@@ -28,7 +28,7 @@ type FirewallSettings struct {
 	EnableEgress         bool   `gorm:"-" json:"enable_egress"`           // 启用出站域名分流（TPROXY）
 	EnableFETV4          bool   `gorm:"-" json:"enable_fet_v4"`           // IPv4 映射端口 FET 检测
 	EnableFETV6          bool   `gorm:"-" json:"enable_fet_v6"`           // IPv6 映射端口 FET 检测
-	FETBlockMinutes      int    `gorm:"-" json:"fet_block_minutes"`       // FET 命中封锁时长（分钟）
+	FETBypassMinutes     int    `gorm:"-" json:"fet_bypass_minutes"`      // FET 拉黑/白名单冷却时长（分钟）
 	EnableProxyBlock     bool   `gorm:"-" json:"enable_proxy_block"`      // 屏蔽 SOCKS/HTTP 代理
 	EnableProcessBlock   bool   `gorm:"-" json:"-"`                       // 旧兼容字段，不持久化
 	EnableProcessBlockV4 bool   `gorm:"-" json:"enable_process_block_v4"` // 进程检测封锁 IPv4
@@ -57,9 +57,11 @@ type firewallBasicConfig struct {
 }
 
 type firewallFETConfig struct {
-	V4           bool `json:"v4"`
-	V6           bool `json:"v6"`
-	BlockMinutes int  `json:"block_minutes"`
+	V4            bool `json:"v4"`
+	V6            bool `json:"v6"`
+	BypassMinutes int  `json:"bypass_minutes"`
+	// BlockMinutes 兼容旧配置；读取时回退，写出时省略。
+	BlockMinutes int `json:"block_minutes,omitempty"`
 }
 
 type firewallProxyBlockConfig struct {
@@ -107,8 +109,8 @@ func (s *FirewallSettings) AfterFind(tx *gorm.DB) error {
 }
 
 func (s *FirewallSettings) packJSON() error {
-	if s.FETBlockMinutes <= 0 {
-		s.FETBlockMinutes = defaultFETBlockMinutes
+	if s.FETBypassMinutes <= 0 {
+		s.FETBypassMinutes = defaultFETBypassMinutes
 	}
 	if s.ProcessScanInterval <= 0 {
 		s.ProcessScanInterval = defaultProcessScanInterval
@@ -125,7 +127,7 @@ func (s *FirewallSettings) packJSON() error {
 		value interface{}
 	}{
 		{&s.Basic, firewallBasicConfig{Enable: s.Enable}},
-		{&s.FET, firewallFETConfig{V4: s.EnableFETV4, V6: s.EnableFETV6, BlockMinutes: s.FETBlockMinutes}},
+		{&s.FET, firewallFETConfig{V4: s.EnableFETV4, V6: s.EnableFETV6, BypassMinutes: s.FETBypassMinutes}},
 		{&s.ProxyBlock, firewallProxyBlockConfig{Block: s.EnableProxyBlock}},
 		{&s.ProcessBlock, firewallProcessBlockConfig{
 			V4:           s.EnableProcessBlockV4,
@@ -154,7 +156,7 @@ func (s *FirewallSettings) unpackJSON() error {
 	s.EnableEgress = false
 	s.EnableFETV4 = false
 	s.EnableFETV6 = false
-	s.FETBlockMinutes = defaultFETBlockMinutes
+	s.FETBypassMinutes = defaultFETBypassMinutes
 	s.EnableProxyBlock = false
 	s.EnableProcessBlock = false
 	s.EnableProcessBlockV4 = false
@@ -182,8 +184,10 @@ func (s *FirewallSettings) unpackJSON() error {
 		}
 		s.EnableFETV4 = c.V4
 		s.EnableFETV6 = c.V6
-		if c.BlockMinutes > 0 {
-			s.FETBlockMinutes = c.BlockMinutes
+		if c.BypassMinutes > 0 {
+			s.FETBypassMinutes = c.BypassMinutes
+		} else if c.BlockMinutes > 0 {
+			s.FETBypassMinutes = c.BlockMinutes
 		}
 	}
 

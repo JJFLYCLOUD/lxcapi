@@ -141,7 +141,7 @@ func saveSettingsDiff(next *models.FirewallSettings, prev models.FirewallSetting
 	}
 	if next.EnableFETV4 != prev.EnableFETV4 ||
 		next.EnableFETV6 != prev.EnableFETV6 ||
-		next.FETBlockMinutes != prev.FETBlockMinutes {
+		next.FETBypassMinutes != prev.FETBypassMinutes {
 		updates["fet"] = next.FET
 	}
 	if next.EnableProxyBlock != prev.EnableProxyBlock {

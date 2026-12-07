@@ -97,11 +97,11 @@
                             <input type="checkbox" id="toggleFETV4" class="toggle toggle-sm toggle-primary"
                                 onchange="saveSetting('enable_fet_v4', this.checked, this)">
                         </div>
-                        <!-- FET 封锁时长 -->
+                        <!-- FET 冷却时长 -->
                         <div class="flex items-center justify-between">
                             <div>
-                                <div class="text-sm font-medium text-gray-700">FET 封锁时长（分钟）</div>
-                                <div class="text-xs text-gray-400">FET 命中后封锁中国 IP 访问该端口的持续时间</div>
+                                <div class="text-sm font-medium text-gray-700">FET 冷却时长（分钟）</div>
+                                <div class="text-xs text-gray-400">分析 5 条流后拉黑或白名单，冷却期间暂停该端口检测</div>
                             </div>
                             <div class="flex items-center gap-2">
                                 <input type="number" id="inputBlockMinutes" min="1" max="1440"
@@ -248,15 +248,15 @@
                 </div>
             </div>
 
-            <!-- ══ 临时封锁端口 + 当前进程封锁容器（并排） ══ -->
+            <!-- ══ FET 端口状态 + 当前进程封锁容器（并排） ══ -->
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
 
-                <!-- 临时封锁端口 -->
+                <!-- FET 端口状态 -->
                 <div class="content-box rounded-lg border border-gray-200 p-4">
                     <div class="flex items-center justify-between mb-3">
                         <h2 class="text-sm font-semibold text-gray-800 flex items-center gap-2">
                             <span class="iconify text-orange-500" data-icon="mdi:lock-clock" data-width="16"></span>
-                            临时封锁端口
+                            FET 端口状态
                             <span class="badge badge-xs badge-ghost" id="blockedPortsCount">0</span>
                         </h2>
                         <button onclick="loadBlockedPorts()" class="btn btn-xs btn-ghost gap-1">
@@ -472,7 +472,7 @@ function loadFirewallSettings() {
         $('#toggleProxyBlock').prop('checked', s.enable_proxy_block);
         $('#toggleProcessBlockV4').prop('checked', s.enable_process_block_v4);
         $('#toggleProcessBlockV6').prop('checked', s.enable_process_block_v6);
-        $('#inputBlockMinutes').val(s.fet_block_minutes || 60);
+        $('#inputBlockMinutes').val(s.fet_bypass_minutes || 60);
         $('#inputProcessNames').val(s.block_process_names || '');
         $('#inputProcessInterval').val(s.process_scan_interval || 60);
         updateProcessBlockNamesRow();
@@ -511,7 +511,7 @@ function saveSetting(key, value, el) {
     });
 }
 
-// 保存 FET 封锁时长（统一保存按钮）
+// 保存 FET 拉黑/白名单冷却时长
 function saveTextSettings() {
     const minutes = parseInt($('#inputBlockMinutes').val());
     if (isNaN(minutes) || minutes < 1) { toast('error', '请输入 ≥1 的整数分钟数'); return; }
@@ -519,7 +519,7 @@ function saveTextSettings() {
         url: '/api/admin/firewall/settings',
         method: 'PUT',
         contentType: 'application/json',
-        data: JSON.stringify({ fet_block_minutes: minutes }),
+        data: JSON.stringify({ fet_bypass_minutes: minutes }),
         success: function(res) {
             if (res.code === 200) toast('success', '已保存');
             else toast('error', res.message || '保存失败');
@@ -557,15 +557,19 @@ function loadBlockedPorts() {
         const ports = res.data || [];
         $('#blockedPortsCount').text(ports.length);
         if (!ports.length) {
-            $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">当前无封锁端口</div>');
+            $('#blockedPortsTable').html('<div class="p-4 text-center text-gray-400 text-sm">当前无冷却端口</div>');
             return;
         }
         ports.sort(function(a, b) { return a.port - b.port; });
         let html = '<div class="overflow-x-auto"><table class="table table-xs w-full">';
-        html += '<thead><tr class="text-xs text-gray-500"><th>端口</th><th>所属容器</th></tr></thead><tbody>';
+        html += '<thead><tr class="text-xs text-gray-500"><th>端口</th><th>状态</th><th>所属容器</th></tr></thead><tbody>';
         ports.forEach(function(p) {
+            const status = p.status === 'blocked'
+                ? '<span class="badge badge-xs badge-error">CN 封锁</span>'
+                : '<span class="badge badge-xs badge-success">白名单</span>';
             html += `<tr>
                 <td class="font-mono font-semibold">${p.port}</td>
+                <td>${status}</td>
                 <td class="text-xs">${p.container_name || '—'}</td>
             </tr>`;
         });

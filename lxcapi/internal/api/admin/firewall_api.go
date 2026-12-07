@@ -24,7 +24,7 @@ func GetFirewallSettings(c *gin.Context) {
 		// manager 未初始化（极少发生），直接读库
 		var s models.FirewallSettings
 		if err := db.DB.First(&s).Error; err != nil {
-			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 60, ProcessScanInterval: 60, BlockProcessNames: models.DefaultBlockProcessNames}
+			s = models.FirewallSettings{ID: 1, FETBypassMinutes: 60, ProcessScanInterval: 60, BlockProcessNames: models.DefaultBlockProcessNames}
 		}
 		response.Success(c, s)
 		return
@@ -39,7 +39,7 @@ func PutFirewallSettings(c *gin.Context) {
 		EnableEgress         *bool   `json:"enable_egress"`
 		EnableFETV4          *bool   `json:"enable_fet_v4"`
 		EnableFETV6          *bool   `json:"enable_fet_v6"`
-		FETBlockMinutes      *int    `json:"fet_block_minutes"`
+		FETBypassMinutes     *int    `json:"fet_bypass_minutes"`
 		EnableProxyBlock     *bool   `json:"enable_proxy_block"`
 		EnableProcessBlock   *bool   `json:"enable_process_block"` // 兼容旧客户端，等价于同时设置 V4/V6
 		EnableProcessBlockV4 *bool   `json:"enable_process_block_v4"`
@@ -59,7 +59,7 @@ func PutFirewallSettings(c *gin.Context) {
 	} else {
 		// fallback：直接读库（manager 未初始化时）
 		if err := db.DB.First(&s).Error; err != nil {
-			s = models.FirewallSettings{ID: 1, FETBlockMinutes: 60, ProcessScanInterval: 60, BlockProcessNames: models.DefaultBlockProcessNames}
+			s = models.FirewallSettings{ID: 1, FETBypassMinutes: 60, ProcessScanInterval: 60, BlockProcessNames: models.DefaultBlockProcessNames}
 		}
 	}
 
@@ -76,8 +76,8 @@ func PutFirewallSettings(c *gin.Context) {
 	if req.EnableFETV6 != nil {
 		s.EnableFETV6 = *req.EnableFETV6
 	}
-	if req.FETBlockMinutes != nil {
-		s.FETBlockMinutes = *req.FETBlockMinutes
+	if req.FETBypassMinutes != nil {
+		s.FETBypassMinutes = *req.FETBypassMinutes
 	}
 	if req.EnableProxyBlock != nil {
 		s.EnableProxyBlock = *req.EnableProxyBlock
@@ -605,7 +605,7 @@ func UpdateChnRoutes(c *gin.Context) {
 }
 
 // GetBlockedPorts GET /api/admin/firewall/blocked-ports
-// 返回当前因 FET 命中而被封锁的端口、所属容器及到期时间。
+// 返回当前 FET 拉黑或白名单冷却中的端口、状态、所属容器及到期时间。
 // 防火墙未启用时返回空列表（不报错），前端据此判断总开关状态。
 func GetBlockedPorts(c *gin.Context) {
 	fw := firewall.GlobalManager
@@ -616,14 +616,22 @@ func GetBlockedPorts(c *gin.Context) {
 	ports := fw.PausedPorts()
 	containers := blockedPortContainerNames(ports)
 	type portEntry struct {
-		Port          int    `json:"port"`
-		ContainerName string `json:"container_name"`
+		Port          int       `json:"port"`
+		ContainerName string    `json:"container_name"`
+		Status        string    `json:"status"`
+		ExpiresAt     time.Time `json:"expires_at"`
 	}
 	entries := make([]portEntry, 0, len(ports))
-	for port := range ports {
+	for port, info := range ports {
+		status := "clean"
+		if info.Blocked {
+			status = "blocked"
+		}
 		entries = append(entries, portEntry{
 			Port:          port,
 			ContainerName: containers[port],
+			Status:        status,
+			ExpiresAt:     info.ExpiresAt,
 		})
 	}
 	response.Success(c, entries)
@@ -631,7 +639,7 @@ func GetBlockedPorts(c *gin.Context) {
 
 // blockedPortContainerNames 根据端口映射表解析封锁端口所属容器。
 // 支持 PublicPortEnd 区间；同一公网端口存在多条映射时取第一条。
-func blockedPortContainerNames(ports map[int]time.Time) map[int]string {
+func blockedPortContainerNames(ports map[int]firewall.PausedPort) map[int]string {
 	names := make(map[int]string, len(ports))
 	if len(ports) == 0 {
 		return names

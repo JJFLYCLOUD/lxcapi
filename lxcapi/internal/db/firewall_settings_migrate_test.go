@@ -123,8 +123,8 @@ func TestEnsureDropsLegacyColumnsWithoutMigration(t *testing.T) {
 	if s.EnableFETV4 || s.EnableFETV6 {
 		t.Fatal("默认 FET 开关应为 false")
 	}
-	if s.FETBlockMinutes != 60 {
-		t.Fatalf("FETBlockMinutes = %d, want 60", s.FETBlockMinutes)
+	if s.FETBypassMinutes != 60 {
+		t.Fatalf("FETBypassMinutes = %d, want 60", s.FETBypassMinutes)
 	}
 	if s.EnableEgress {
 		t.Fatal("默认 enable_egress 应为 false")
@@ -154,7 +154,7 @@ func TestFirewallSettingsJSONRoundTrip(t *testing.T) {
 		EnableEgress:         true,
 		EnableFETV4:          true,
 		EnableFETV6:          false,
-		FETBlockMinutes:      15,
+		FETBypassMinutes:     15,
 		EnableProxyBlock:     true,
 		EnableProcessBlockV4: true,
 		EnableProcessBlockV6: true,
@@ -200,7 +200,7 @@ func TestFirewallSettingsJSONRoundTrip(t *testing.T) {
 	}
 	if out.Enable != in.Enable || out.EnableEgress != in.EnableEgress ||
 		out.EnableFETV4 != in.EnableFETV4 || out.EnableFETV6 != in.EnableFETV6 ||
-		out.FETBlockMinutes != in.FETBlockMinutes || out.EnableProxyBlock != in.EnableProxyBlock ||
+		out.FETBypassMinutes != in.FETBypassMinutes || out.EnableProxyBlock != in.EnableProxyBlock ||
 		out.EnableProcessBlockV4 != in.EnableProcessBlockV4 || out.EnableProcessBlockV6 != in.EnableProcessBlockV6 ||
 		out.BlockProcessNames != in.BlockProcessNames || out.ProcessScanInterval != in.ProcessScanInterval {
 		t.Fatalf("扁平字段回读不一致: %+v", out)

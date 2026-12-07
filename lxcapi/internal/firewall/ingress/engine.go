@@ -21,6 +21,13 @@ const (
 	queueNum  = 4032 // 防火墙专用 NFQUEUE 编号，避开常见服务
 	queueSize = 4096
 
+	// fetAnalyzeFlows 是端口 FET 判定的分析窗口：收集该数量的可分析流后决定。
+	fetAnalyzeFlows = 5
+	// fetMinPayload 是 FET 分析的最小首包长度；更短的首包不计数也不判定。
+	fetMinPayload = 16
+	// fetDecisionCooldown 防止决策回调执行期间同一端口被重复触发。
+	fetDecisionCooldown = 2 * time.Second
+
 	// maxFlowEntries 限制流状态表容量，超过时整体清空（新连接会重新建立状态，
 	// 清空只会让正在进行的连接跳过检测，不会造成误封）。
 	maxFlowEntries = 65536
@@ -47,10 +54,13 @@ type Engine struct {
 	enableFET        bool         // 开启 FET 检测
 	enableProxyBlock bool         // 开启代理协议屏蔽
 
-	onBlockPort func(port int) // FET 命中时回调 Manager（端口级封锁）
+	onBlockPort func(port int) // FET 命中达到阈值时回调 Manager（端口级 CN 封锁）
+	onAllowPort func(port int) // 连续 N 条流无 FET 时回调 Manager（端口白名单）
 
-	// fetBlocking 防止同一端口在规则移除前被大量并发包重复触发回调。
-	fetBlocking map[int]bool
+	// portDeciding 防止同一端口在冷却规则生效前被大量并发包重复触发回调。
+	portDeciding map[int]bool
+	// portStats 记录每个端口的 FET 分析窗口统计。
+	portStats map[int]*fetPortStats
 
 	// 流状态表：只有表内 waiting 状态的首个 payload 包会进入检测。
 	flowMu sync.Mutex
@@ -77,27 +87,47 @@ type flowState struct {
 	lastSeen  time.Time // 最近一次看到该流的时间
 }
 
+// fetPortStats 记录单个端口的 FET 分析窗口。
+type fetPortStats struct {
+	analyzed int // 已分析流数（首包长度 >= fetMinPayload）
+	fetHits  int // 其中判定为 FET 的流数
+}
+
 // NewEngine 创建入站检测引擎，不立即启动 NFQUEUE 监听。
 func NewEngine() *Engine {
 	return &Engine{
-		ports:       make(map[int]bool),
-		fetBlocking: make(map[int]bool),
-		flows:       make(map[flowKey]*flowState),
+		ports:        make(map[int]bool),
+		portDeciding: make(map[int]bool),
+		portStats:    make(map[int]*fetPortStats),
+		flows:        make(map[flowKey]*flowState),
 	}
 }
 
 // SetFETHitCallback 注入 FET 命中回调（由 Manager 在初始化时注入）。
-// Engine 检测到 FET 流量时调用 cb(dstPort)，由 Manager 触发 nftables 封锁。
+// Engine 检测到 FET 命中达到阈值时调用 cb(dstPort)，由 Manager 触发 nftables 封锁。
 func (e *Engine) SetFETHitCallback(cb func(port int)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.onBlockPort = cb
 }
 
+// SetFETCleanCallback 注入端口白名单回调（由 Manager 在初始化时注入）。
+// Engine 连续分析 N 条流未命中 FET 时调用 cb(dstPort)，由 Manager 暂停该端口检测。
+func (e *Engine) SetFETCleanCallback(cb func(port int)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onAllowPort = cb
+}
+
 // SetFlags 设置全局检测 flag。enableFET 开启 FET 检测，enableProxyBlock 开启代理屏蔽。
 func (e *Engine) SetFlags(enableFET, enableProxyBlock bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.enableFET != enableFET {
+		// FET 开关变化时重置端口窗口，避免沿用旧统计。
+		e.portStats = make(map[int]*fetPortStats)
+		e.portDeciding = make(map[int]bool)
+	}
 	e.enableFET = enableFET
 	e.enableProxyBlock = enableProxyBlock
 }
@@ -110,6 +140,17 @@ func (e *Engine) SetPorts(ports []int) {
 	for _, p := range ports {
 		e.ports[p] = true
 	}
+	// 端口集合变化时重置统计，避免已移除端口的旧窗口影响后续判定。
+	e.portStats = make(map[int]*fetPortStats)
+	e.portDeciding = make(map[int]bool)
+}
+
+// ResetPort 清除指定端口的 FET 窗口与决策锁（冷却结束恢复检测时调用）。
+func (e *Engine) ResetPort(port int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.portStats, port)
+	delete(e.portDeciding, port)
 }
 
 // Start 启动 NFQUEUE 监听；已在运行时幂等返回 nil。
@@ -166,6 +207,8 @@ func (e *Engine) Stop() {
 	e.flowMu.Lock()
 	e.flows = make(map[flowKey]*flowState)
 	e.flowMu.Unlock()
+	e.portStats = make(map[int]*fetPortStats)
+	e.portDeciding = make(map[int]bool)
 }
 
 // flowCleanup 定期回收空闲的流状态。
@@ -235,7 +278,6 @@ func (e *Engine) classify(raw []byte) int {
 	registered := e.ports[int(dstPort)]
 	enableFET := e.enableFET
 	enableProxy := e.enableProxyBlock
-	onBlockPort := e.onBlockPort
 	e.mu.RUnlock()
 
 	if !registered {
@@ -275,32 +317,83 @@ func (e *Engine) classify(raw []byte) int {
 		return nfqueue.NfDrop
 	}
 
-	// FET 检测（全加密流量，命中后端口级封锁中国 IP）
-	if enableFET && IsFET(payload) {
-		if onBlockPort != nil {
-			e.mu.Lock()
-			already := e.fetBlocking[int(dstPort)]
-			if !already {
-				e.fetBlocking[int(dstPort)] = true
-			}
-			e.mu.Unlock()
-			if !already {
-				port := int(dstPort)
-				go func() {
-					defer func() {
-						e.mu.Lock()
-						delete(e.fetBlocking, port)
-						e.mu.Unlock()
-					}()
-					onBlockPort(port)
-				}()
-			}
+	// FET 检测：按端口收集可分析流，命中 2 条则拉黑，连续 5 条干净则白名单。
+	if enableFET && len(payload) >= fetMinPayload {
+		isFET := IsFET(payload)
+		e.mu.RLock()
+		onBlockPort := e.onBlockPort
+		onAllowPort := e.onAllowPort
+		e.mu.RUnlock()
+
+		block, allow := e.recordFETFlow(int(dstPort), isFET)
+		if block && onBlockPort != nil {
+			port := int(dstPort)
+			go func() {
+				onBlockPort(port)
+				time.AfterFunc(fetDecisionCooldown, func() { e.clearPortDeciding(port) })
+			}()
+		} else if allow && onAllowPort != nil {
+			port := int(dstPort)
+			go func() {
+				onAllowPort(port)
+				time.AfterFunc(fetDecisionCooldown, func() { e.clearPortDeciding(port) })
+			}()
 		}
-		logger.Warn("防火墙: FET 命中 dport=%d，封锁端口（中国 IP）", dstPort)
-		return nfqueue.NfDrop
+
+		if isFET {
+			logger.Warn("防火墙: FET 命中 dport=%d", dstPort)
+			return nfqueue.NfDrop
+		}
 	}
 
 	return nfqueue.NfAccept
+}
+
+// recordFETFlow 记录一条可分析流的 FET 结果，并返回是否应拉黑/白名单。
+// 规则：
+//   - 命中 >=2 条 → 拉黑
+//   - 窗口内命中 0 条 → 白名单
+//   - 命中 1 条 → 重置窗口，继续观察
+func (e *Engine) recordFETFlow(port int, isFET bool) (block, allow bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.portDeciding[port] {
+		return false, false
+	}
+	st := e.portStats[port]
+	if st == nil {
+		st = &fetPortStats{}
+		e.portStats[port] = st
+	}
+	st.analyzed++
+	if isFET {
+		st.fetHits++
+	}
+
+	switch {
+	case st.fetHits >= 2:
+		delete(e.portStats, port)
+		e.portDeciding[port] = true
+		return true, false
+	case st.analyzed >= fetAnalyzeFlows:
+		if st.fetHits == 0 {
+			delete(e.portStats, port)
+			e.portDeciding[port] = true
+			return false, true
+		}
+		// 恰好 1 次命中：重置统计，继续观察。
+		st.analyzed = 0
+		st.fetHits = 0
+	}
+	return false, false
+}
+
+// clearPortDeciding 清除端口的决策锁，允许下一轮窗口重新判定。
+func (e *Engine) clearPortDeciding(port int) {
+	e.mu.Lock()
+	delete(e.portDeciding, port)
+	e.mu.Unlock()
 }
 
 // makeFlowKey 构造规范化流 key（IPv4 以 IPv4-mapped IPv6 形式存储）。

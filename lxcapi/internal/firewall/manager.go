@@ -44,8 +44,8 @@ type Manager struct {
 	portHandles  map[int][]string
 	portProtocol map[int]string // port → "tcp"/"udp"/"both"
 
-	// ports currently in CN-block state: port → expiry time
-	pausedPorts map[int]time.Time
+	// ports currently paused: port → 状态与到期时间
+	pausedPorts map[int]PausedPort
 
 	// 进程检测封锁：当前正在被封锁的容器 name → {v4, v6}
 	processBlockMu      sync.RWMutex
@@ -68,6 +68,12 @@ type Manager struct {
 
 var GlobalManager *Manager
 
+// PausedPort 描述一个进入 FET 冷却期的端口。
+type PausedPort struct {
+	ExpiresAt time.Time
+	Blocked   bool // true = CN 封锁；false = 白名单
+}
+
 // InitManager initialises the firewall subsystem and starts all engines.
 // Call after ipv4/ipv6 managers have been initialised.
 // InitManager 初始化防火墙管理器。配置全部来自数据库 firewall_settings 表，
@@ -79,7 +85,7 @@ func InitManager() error {
 	if err := db.DB.First(&s).Error; err != nil {
 		s = models.FirewallSettings{
 			ID:                  1,
-			FETBlockMinutes:     60,
+			FETBypassMinutes:    60,
 			ProcessScanInterval: 60,
 			DomainRoutesJSON:    "[]",
 			BlockedCIDRsJSON:    "[]",
@@ -104,7 +110,7 @@ func InitManager() error {
 		settings:            s,
 		portHandles:         make(map[int][]string),
 		portProtocol:        make(map[int]string),
-		pausedPorts:         make(map[int]time.Time),
+		pausedPorts:         make(map[int]PausedPort),
 		processBlockedConts: make(map[string]processBlockEntry),
 	}
 	GlobalManager = m
@@ -171,6 +177,9 @@ func (m *Manager) startRuntime() error {
 	// Wire FET-hit callback: engine calls back into Manager to pause port queue
 	engine.SetFETHitCallback(func(port int) {
 		m.onFETHit(port)
+	})
+	engine.SetFETCleanCallback(func(port int) {
+		m.onFETClean(port)
 	})
 	m.mu.Lock()
 	m.ingressEngine = engine
@@ -305,7 +314,7 @@ func (m *Manager) stopRuntime() {
 	// 清空运行期端口句柄与暂停记录
 	m.portHandles = make(map[int][]string)
 	m.portProtocol = make(map[int]string)
-	m.pausedPorts = make(map[int]time.Time)
+	m.pausedPorts = make(map[int]PausedPort)
 	m.mu.Unlock()
 
 	if cancelCleanup != nil {
@@ -418,11 +427,24 @@ func (m *Manager) SyncPortsFromMappings() error {
 	AddBlockedDropRules()
 	AddProcessBlockRules()
 
+	// 生成当前处于 FET 冷却期的端口集合；冷却期内不重新挂 NFQUEUE。
+	m.mu.RLock()
+	paused := make(map[int]bool, len(m.pausedPorts))
+	for port := range m.pausedPorts {
+		paused[port] = true
+	}
+	m.mu.RUnlock()
+
 	m.mu.Lock()
 	m.portHandles = make(map[int][]string)
 	m.portProtocol = make(map[int]string)
 	for _, port := range ports {
 		// v6 映射端口使用 tcp；实际同时覆盖 v4/v6 相同端口号
+		if paused[port] {
+			m.portHandles[port] = nil
+			m.portProtocol[port] = "tcp"
+			continue
+		}
 		handles, err := AddPortQueueRule(port, "tcp")
 		if err != nil {
 			logger.Warn("防火墙: 添加端口 %d NFQUEUE 规则失败: %v", port, err)
@@ -464,8 +486,8 @@ func (m *Manager) ApplySettings(s models.FirewallSettings) error {
 	s.CNIPV6URL = current.CNIPV6URL
 	s.EnableProcessBlock = false
 
-	if s.FETBlockMinutes <= 0 {
-		s.FETBlockMinutes = 60
+	if s.FETBypassMinutes <= 0 {
+		s.FETBypassMinutes = 60
 	}
 	if s.ProcessScanInterval <= 0 {
 		s.ProcessScanInterval = 60
@@ -512,11 +534,11 @@ func (m *Manager) GetSettings() models.FirewallSettings {
 	return m.settings
 }
 
-// fetBlockWindow 返回 FET 命中封锁时长（由 fet_block_minutes 决定）。
-func (m *Manager) fetBlockWindow() time.Duration {
+// fetBypassWindow 返回 FET 拉黑/白名单的冷却时长（由 fet_bypass_minutes 决定）。
+func (m *Manager) fetBypassWindow() time.Duration {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	minutes := m.settings.FETBlockMinutes
+	minutes := m.settings.FETBypassMinutes
 	if minutes <= 0 {
 		minutes = 60
 	}
@@ -654,6 +676,12 @@ func AddBlockedPort(port int, timeout time.Duration) error {
 	return nil
 }
 
+// RemoveBlockedPort 从 blocked_ports 集合删除端口（白名单决策时清理残留元素）。
+func RemoveBlockedPort(port int) {
+	exec.Command("nft", "delete", "element", "inet", filterTable, blockedPortsSet,
+		fmt.Sprintf("%d", port)).Run()
+}
+
 // SyncCNIPSet 用给定 CIDR 列表整体重建 cnip4/cnip6 集合。
 // 数据来自 chnroutes2 (https://github.com/misakaio/chnroutes2)。
 // 非法条目会被忽略；某一地址族没有有效数据时不会清空该族现有集合。
@@ -741,10 +769,19 @@ func (m *Manager) reloadBlockedCIDRs() error {
 	return SyncBlockedCIDRs(rows, bridgeIface)
 }
 
-// onFETHit is called by the ingress Engine when FET is detected on a port.
-// It adds the port to the nftables blocked_ports set (kernel drops CN IPs automatically)
-// and removes the NFQUEUE rule for that port until the block window expires.
+// onFETHit 由 ingress Engine 在端口命中 2 条 FET 流后调用：
+// 把端口加入 blocked_ports（内核丢弃 CN IP 访问），并暂停该端口的 NFQUEUE 检测。
 func (m *Manager) onFETHit(port int) {
+	m.pausePort(port, true)
+}
+
+// onFETClean 由 ingress Engine 在端口连续 N 条流未命中 FET 后调用：
+// 只暂停该端口的 NFQUEUE 检测，加入白名单，不做 CN 封锁。
+func (m *Manager) onFETClean(port int) {
+	m.pausePort(port, false)
+}
+
+func (m *Manager) pausePort(port int, blocked bool) {
 	m.mu.Lock()
 	proto, ok := m.portProtocol[port]
 	m.mu.Unlock()
@@ -752,26 +789,36 @@ func (m *Manager) onFETHit(port int) {
 		proto = "tcp"
 	}
 
-	blockWindow := m.fetBlockWindow()
+	window := m.fetBypassWindow()
 
 	m.rulesMu.Lock()
-	// Add to nftables blocked_ports (kernel drops @cnip4/@cnip6 traffic to this port)
-	if err := AddBlockedPort(port, blockWindow); err != nil {
-		m.rulesMu.Unlock()
-		logger.Warn("防火墙: blocked_ports 写入失败(port=%d)，保持 NFQUEUE 检测: %v", port, err)
-		return
+	if blocked {
+		// 内核按 blocked_ports 集合元素直接丢弃 CN IP 的访问。
+		// nft 元素比 UI/恢复窗口多保留 30 秒，避免清理协程 15 秒轮询期间
+		// 出现“CN 封锁已过期但 NFQUEUE 尚未恢复”的空窗。
+		if err := AddBlockedPort(port, window+30*time.Second); err != nil {
+			m.rulesMu.Unlock()
+			logger.Warn("防火墙: blocked_ports 写入失败(port=%d)，保持 NFQUEUE 检测: %v", port, err)
+			return
+		}
+	} else {
+		// 白名单优先：清除可能残留的 CN 封锁元素。
+		RemoveBlockedPort(port)
 	}
 
-	// Pause NFQUEUE rule for this port (no need to send CN traffic to userspace)
+	// 暂停 NFQUEUE 规则，冷却期内不再送用户态检测。
 	PausePortQueue(port, proto)
 
-	// Record expiry so cleanup goroutine can resume
 	m.mu.Lock()
-	m.pausedPorts[port] = time.Now().Add(blockWindow)
+	m.pausedPorts[port] = PausedPort{ExpiresAt: time.Now().Add(window), Blocked: blocked}
 	m.mu.Unlock()
 	m.rulesMu.Unlock()
 
-	logger.Info("防火墙: 端口 %d FET 命中，已封锁中国 IP 访问 %v", port, blockWindow)
+	if blocked {
+		logger.Info("防火墙: 端口 %d FET 命中，已封锁中国 IP 访问 %v", port, window)
+	} else {
+		logger.Info("防火墙: 端口 %d 连续无 FET，已加入白名单 %v", port, window)
+	}
 }
 
 // startPausedPortCleanup 启动端口封锁到期恢复循环（幂等）。
@@ -788,6 +835,13 @@ func (m *Manager) startPausedPortCleanup() {
 	go m.pausedPortCleanup(ctx)
 }
 
+// getIngressEngine 返回当前 ingress 引擎（可能为 nil）。
+func (m *Manager) getIngressEngine() *ingress.Engine {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ingressEngine
+}
+
 // pausedPortCleanup watches pausedPorts and re-enables NFQUEUE rules after expiry.
 func (m *Manager) pausedPortCleanup(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
@@ -800,8 +854,8 @@ func (m *Manager) pausedPortCleanup(ctx context.Context) {
 			now := time.Now()
 			m.mu.Lock()
 			expired := make([]int, 0)
-			for port, exp := range m.pausedPorts {
-				if now.After(exp) {
+			for port, info := range m.pausedPorts {
+				if now.After(info.ExpiresAt) {
 					expired = append(expired, port)
 				}
 			}
@@ -826,18 +880,21 @@ func (m *Manager) pausedPortCleanup(ctx context.Context) {
 					m.mu.Lock()
 					m.portHandles[port] = handles
 					m.mu.Unlock()
-					logger.Info("防火墙: 端口 %d 封锁到期，已恢复 NFQUEUE 检测", port)
+					if engine := m.getIngressEngine(); engine != nil {
+						engine.ResetPort(port)
+					}
+					logger.Info("防火墙: 端口 %d 冷却到期，已恢复 NFQUEUE 检测", port)
 				}
 			}
 		}
 	}
 }
 
-// PausedPorts returns currently blocked ports and their expiry times (for API).
-func (m *Manager) PausedPorts() map[int]time.Time {
+// PausedPorts returns currently paused ports (blocked or whitelist) and their expiry times (for API).
+func (m *Manager) PausedPorts() map[int]PausedPort {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make(map[int]time.Time, len(m.pausedPorts))
+	out := make(map[int]PausedPort, len(m.pausedPorts))
 	for k, v := range m.pausedPorts {
 		out[k] = v
 	}
