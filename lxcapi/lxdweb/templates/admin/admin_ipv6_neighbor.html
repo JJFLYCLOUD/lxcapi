@@ -69,6 +69,14 @@
                         <label class="block text-xs font-medium text-gray-700 mb-1">网关地址 (gateway)</label>
                         <input type="text" id="gateway" class="w-full px-2 py-1.5 text-sm border border-gray-300 rounded focus:ring-1 focus:ring-blue-500" placeholder="例如: 2001:db8:1::1" maxlength="64">
                     </div>
+
+                    <div class="flex items-center gap-3 p-3 bg-gray-50 border border-gray-200 rounded-lg">
+                        <input type="checkbox" id="continuous" class="toggle toggle-sm toggle-primary" style="height: 1.25rem; width: 2.5rem;">
+                        <div>
+                            <div class="text-sm font-medium text-gray-800">持续发送邻居请求</div>
+                            <div class="text-xs text-gray-500">开启后每隔一个流量采集周期，为所有运行中容器的 IPv6 发送邻居请求</div>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="flex gap-3 mt-6">
@@ -91,6 +99,7 @@
                     <li>请求目标为配置的网关地址，使网关学习到该IPv6对应的邻居转发关系。</li>
                     <li>发送的源地址为容器自身的IPv6地址。</li>
                     <li>开启后会为每个匹配前缀的容器IPv6添加内核代理邻居条目（等价 ip -6 neigh add proxy），网关重新解析地址时本机可持续应答。</li>
+                    <li>开启“持续发送”后，改为每隔一个流量采集间隔由独立定时器统一为所有已采集容器的 IPv6 发送邻居请求。</li>
                     <li>关闭主开关、修改网卡/前缀时，会自动清理匹配前缀的代理NDP条目；容器删除或重装换址时也会清理旧条目。</li>
                     <li>关闭主开关后停止发送（不执行内核参数设置）。</li>
                 </ul>
@@ -102,6 +111,11 @@
     {{template "admin/admin_footer.html" .}}
 
     <script>
+        function updateContinuousState() {
+            const mainEnabled = $('#enabled').is(':checked');
+            $('#continuous').prop('disabled', !mainEnabled);
+        }
+
         function loadConfig() {
             $.get('/api/admin/nserIPv6/settings', function(result) {
                 if (result.code === 200 && result.data) {
@@ -110,8 +124,34 @@
                     $('#iface').val(result.data.iface || '');
                     $('#prefix').val(result.data.prefix || '');
                     $('#gateway').val(result.data.gateway || '');
+                    $('#continuous').prop('checked', !!result.data.continuous);
+                    updateContinuousState();
                 } else {
                     alert('加载配置失败: ' + (result.msg || '未知错误'));
+                }
+            });
+        }
+
+        function toggleContinuous() {
+            const next = $('#continuous').is(':checked');
+            $.ajax({
+                url: '/api/admin/nserIPv6/continuous',
+                type: 'POST',
+                contentType: 'application/json',
+                data: JSON.stringify({ enabled: next }),
+                success: function(result) {
+                    if (result.code === 200) {
+                        $('#continuous').prop('checked', !!result.data.continuous);
+                    } else {
+                        $('#continuous').prop('checked', !next);
+                        alert('设置失败: ' + (result.msg || '未知错误'));
+                    }
+                    updateContinuousState();
+                },
+                error: function() {
+                    $('#continuous').prop('checked', !next);
+                    alert('设置失败');
+                    updateContinuousState();
                 }
             });
         }
@@ -136,6 +176,10 @@
                 data: JSON.stringify({ enabled: enabled, iface: iface, prefix: prefix, gateway: gateway }),
                 success: function(result) {
                     if (result.code === 200) {
+                        if (!enabled) {
+                            $('#continuous').prop('checked', false);
+                        }
+                        updateContinuousState();
                         alert('保存成功！');
                     } else {
                         alert('保存失败: ' + (result.msg || '未知错误'));
@@ -146,6 +190,8 @@
 
         $(document).ready(function() {
             loadConfig();
+            $('#continuous').on('change', toggleContinuous);
+            $('#enabled').on('change', updateContinuousState);
         });
     </script>
 

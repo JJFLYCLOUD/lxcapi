@@ -67,14 +67,18 @@ func SaveIPv6NeighborConfig(c *gin.Context) {
 	config.Iface = req.Iface
 	config.Prefix = req.Prefix
 	config.Gateway = req.Gateway
+	if !req.Enabled {
+		// 主开关关闭时同时停止持续发送，避免下次启用时意外恢复。
+		config.Continuous = false
+	}
 
 	if err := db.DB.Save(&config).Error; err != nil {
 		response.Error(c, 500, "保存失败: "+err.Error())
 		return
 	}
 
-	if req.Enabled && !wasEnabled {
-		ipv6.ApplySysctl()
+	if req.Enabled {
+		ipv6.EnsureNeighborSysctls(req.Iface)
 	}
 
 	monitor.ReloadNeighborConfig()
@@ -83,6 +87,42 @@ func SaveIPv6NeighborConfig(c *gin.Context) {
 		ipv6.FlushProxyNDP(oldIface, oldPrefix)
 	}
 	if req.Enabled {
+		monitor.RefreshProxyNDP()
+	}
+
+	response.Success(c, config)
+}
+
+// SetIPv6NeighborContinuous 即时开关“持续发送”，无需重新保存整份配置。
+func SetIPv6NeighborContinuous(c *gin.Context) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, 400, "参数错误: "+err.Error())
+		return
+	}
+
+	var config models.IPv6NeighborConfig
+	if err := db.DB.First(&config).Error; err != nil {
+		response.Error(c, 404, "IPv6邻居请求配置不存在")
+		return
+	}
+
+	if req.Enabled && !config.Enabled {
+		response.Error(c, 400, "请先启用IPv6邻居请求")
+		return
+	}
+
+	config.Continuous = req.Enabled
+	if err := db.DB.Save(&config).Error; err != nil {
+		response.Error(c, 500, "保存失败: "+err.Error())
+		return
+	}
+
+	monitor.ReloadNeighborConfig()
+	if req.Enabled {
+		// 立即采集一次容器地址，避免等到下一个监控周期才开始发送。
 		monitor.RefreshProxyNDP()
 	}
 

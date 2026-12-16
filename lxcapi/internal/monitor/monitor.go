@@ -10,6 +10,7 @@ import (
 	"lxcapi/models"
 	"lxcapi/pkg/logger"
 	"lxcapi/pkg/plugin"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,9 @@ type Monitor struct {
 	lxcClient *lxc.Client
 	interval  time.Duration
 	neighbor  atomic.Value
+
+	// neighborAddrs 保存最近一轮采集到的容器 IPv6 快照，供持续发送循环使用。
+	neighborAddrs atomic.Value
 
 	lastResetMonth   int
 	lastResetDay     int
@@ -64,6 +68,9 @@ func (m *Monitor) Start(ctx context.Context) {
 
 	logger.Info("流量监控已启动，采样间隔: %v", m.interval)
 
+	// 持续发送循环：开关打开时，每个采集间隔为所有已采集容器 IPv6 发送邻居请求
+	go m.runContinuousNeighbor(ctx)
+
 	// 启动时全量补重置一次未重置流量
 	m.maybeAutoResetTraffic()
 
@@ -87,6 +94,9 @@ func (m *Monitor) Start(ctx context.Context) {
 				}
 			}
 		}
+
+		// 发布本轮采集到的容器 IPv6 快照，供持续发送循环使用
+		m.publishNeighborAddrs()
 
 		// 本周期结束后对账：补齐缺失的代理NDP条目，清理连续缺席的残留条目
 		m.reconcileProxyNDP()
@@ -279,11 +289,85 @@ func (m *Monitor) handleIPv6NeighborRequests(containerName string, state *contai
 
 		m.markDesired(ip)
 
+		// 开启持续发送后，NS 统一由 runContinuousNeighbor 发送，
+		// 这里只负责收集地址和代理NDP条目，避免同一地址重复发送。
+		if cfg.Continuous {
+			continue
+		}
+
 		if err := ipv6.AnnounceNeighbor(cfg.Iface, ip, cfg.Gateway); err != nil {
 			logger.Warn("容器 %s IPv6邻居请求发送失败 %s -> %s: %v", containerName, ip, cfg.Gateway, err)
 			continue
 		}
 	}
+}
+
+// runContinuousNeighbor 在持续发送开关打开时，按流量采集间隔为所有已采集的
+// 容器 IPv6 发送邻居请求。开关或主配置变化时通过 reloadNeighborConfig 生效，
+// 不需要重启协程。
+func (m *Monitor) runContinuousNeighbor(ctx context.Context) {
+	interval := m.interval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.sendContinuousNeighbors()
+		}
+	}
+}
+
+func (m *Monitor) sendContinuousNeighbors() {
+	cfg := m.neighbor.Load().(models.IPv6NeighborConfig)
+	if !cfg.Enabled || !cfg.Continuous || cfg.Iface == "" || cfg.Gateway == "" || cfg.Prefix == "" {
+		return
+	}
+
+	snapshot := m.neighborAddrs.Load()
+	if snapshot == nil {
+		return
+	}
+	addrs, _ := snapshot.([]string)
+	if len(addrs) == 0 {
+		return
+	}
+
+	ok, failed := 0, 0
+	for _, ip := range addrs {
+		if !ipv6.InPrefix(ip, cfg.Prefix) {
+			continue
+		}
+		if err := ipv6.AnnounceNeighborQuiet(cfg.Iface, ip, cfg.Gateway); err != nil {
+			failed++
+			continue
+		}
+		ok++
+	}
+
+	if failed > 0 {
+		logger.Warn("IPv6持续发送: 成功 %d 个, 失败 %d 个", ok, failed)
+	}
+}
+
+// publishNeighborAddrs 将本轮采集到的地址集合复制成快照，避免持续发送
+// 循环读取正在变化的 cycleDesired。
+func (m *Monitor) publishNeighborAddrs() {
+	m.proxyMu.Lock()
+	addrs := make([]string, 0, len(m.cycleDesired))
+	for addr := range m.cycleDesired {
+		addrs = append(addrs, addr)
+	}
+	m.proxyMu.Unlock()
+
+	sort.Strings(addrs)
+	m.neighborAddrs.Store(addrs)
 }
 
 func (m *Monitor) beginProxyCycle() {
@@ -407,6 +491,9 @@ func (m *Monitor) refreshProxyNDP() {
 		}
 		m.handleIPv6NeighborRequests(c.Name, state)
 	}
+
+	// 立即发布快照，持续发送开关打开后无需等待下一个监控周期。
+	m.publishNeighborAddrs()
 }
 
 func (m *Monitor) reloadNeighborConfig() {

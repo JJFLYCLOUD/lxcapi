@@ -371,6 +371,7 @@ func main() {
 		adminAPI.POST("/port-range/config", admin.SavePortRangeConfig)
 		adminAPI.GET("/nserIPv6/settings", admin.GetIPv6NeighborConfig)
 		adminAPI.PUT("/nserIPv6/settings", admin.SaveIPv6NeighborConfig)
+		adminAPI.POST("/nserIPv6/continuous", admin.SetIPv6NeighborContinuous)
 		adminAPI.GET("/ip-pool/settings", admin.GetIPPoolSettings)
 		adminAPI.PUT("/ip-pool/settings", admin.UpdateIPPoolSettings)
 		adminAPI.POST("/console/create-token", console.CreateToken)

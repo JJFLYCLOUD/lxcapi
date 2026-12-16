@@ -41,7 +41,7 @@ func neighborInit() {
 
 	if cfg.Enabled {
 		logger.OK("IPv6邻居请求已启用: iface=%s prefix=%s gateway=%s", cfg.Iface, cfg.Prefix, cfg.Gateway)
-		ApplySysctl()
+		EnsureNeighborSysctls(cfg.Iface)
 	}
 }
 

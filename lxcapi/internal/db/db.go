@@ -45,6 +45,12 @@ func Init() error {
 		if err != nil {
 			return err
 		}
+		// SQLite 只允许单写者：进程内所有读写共用一条连接，由 database/sql 排队，
+		// 避免任务 Worker、流量监控和 HTTP 接口并发写导致 SQLITE_BUSY。
+		// 注意：不要在 db.DB.Transaction 内嵌套调用全局 db.DB，否则单连接会自锁。
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(1)
+		sqlDB.SetConnMaxLifetime(0)
 		DB, err = gorm.Open(sqlite.Dialector{Conn: sqlDB}, &gorm.Config{})
 	}
 

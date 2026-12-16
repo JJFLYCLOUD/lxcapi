@@ -26,10 +26,20 @@ import (
 // 始终先添加内核代理NDP条目（等价 ip -6 neigh add proxy），
 // 随后发送邻居请求。代理条目添加失败仅记录告警，不影响邻居请求发送。
 func AnnounceNeighbor(iface, addr, gateway string) error {
+	return announceNeighbor(iface, addr, gateway, true)
+}
+
+// AnnounceNeighborQuiet 与 AnnounceNeighbor 相同，但不逐条记录成功日志，
+// 供持续发送循环使用，避免高频日志刷屏。
+func AnnounceNeighborQuiet(iface, addr, gateway string) error {
+	return announceNeighbor(iface, addr, gateway, false)
+}
+
+func announceNeighbor(iface, addr, gateway string, logSuccess bool) error {
 	if err := AddProxyNDP(iface, addr); err != nil {
 		logger.Warn("添加IPv6代理NDP条目失败 %s dev %s: %v", addr, iface, err)
 	}
-	return NserIPv6(iface, addr, gateway)
+	return nserIPv6(iface, addr, gateway, logSuccess)
 }
 
 // NserIPv6 sends an IPv6 Neighbor Solicitation from srcIP toward dstIP (the gateway)
@@ -37,6 +47,10 @@ func AnnounceNeighbor(iface, addr, gateway string) error {
 //
 //	nser -iface <iface> -src <srcIP> -dst <dstIP>
 func NserIPv6(iface string, srcIP, dstIP string) error {
+	return nserIPv6(iface, srcIP, dstIP, true)
+}
+
+func nserIPv6(iface, srcIP, dstIP string, logSuccess bool) error {
 	sourceIP := net.ParseIP(strings.TrimSpace(srcIP))
 	if sourceIP == nil {
 		return fmt.Errorf("无效的源IPv6地址: %s", srcIP)
@@ -45,11 +59,11 @@ func NserIPv6(iface string, srcIP, dstIP string) error {
 	if targetIP == nil {
 		return fmt.Errorf("无效的目标IPv6地址: %s", dstIP)
 	}
-	return sendNS(iface, sourceIP, targetIP)
+	return sendNS(iface, sourceIP, targetIP, logSuccess)
 }
 
 // sendNS builds and sends a Neighbor Solicitation packet using native Go raw sockets.
-func sendNS(ifaceName string, sourceIP, targetIP net.IP) error {
+func sendNS(ifaceName string, sourceIP, targetIP net.IP, logSuccess bool) error {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return fmt.Errorf("failed to get interface %s: %w", ifaceName, err)
@@ -106,7 +120,9 @@ func sendNS(ifaceName string, sourceIP, targetIP net.IP) error {
 		return fmt.Errorf("failed to write packet: %w", err)
 	}
 
-	logger.OK("nser: 已发送IPv6邻居请求 %s -> 网关 %s (iface %s)", sourceIP, targetIP, ifaceName)
+	if logSuccess {
+		logger.OK("nser: 已发送IPv6邻居请求 %s -> 网关 %s (iface %s)", sourceIP, targetIP, ifaceName)
+	}
 	return nil
 }
 
