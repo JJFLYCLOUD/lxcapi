@@ -89,8 +89,17 @@ func Init() error {
 	// firewall_settings 始终由独立逻辑维护：结构不匹配时直接重建（不迁移旧数据）。
 	ensureFirewallSettings()
 
-	if err := DB.AutoMigrate(migrateModels...); err != nil {
-		return err
+	if DB.Dialector.Name() == "sqlite" {
+		// SQLite 不走 GORM 自带 AutoMigrate：其对 uniqueIndex+size 字段的列类型
+		// 判断存在误判，会重建整张表，并在旧库无引号列定义上直接报错。
+		// 详见 sqlite_migrate.go。
+		if err := migrateSQLite(migrateModels...); err != nil {
+			return err
+		}
+	} else {
+		if err := DB.AutoMigrate(migrateModels...); err != nil {
+			return err
+		}
 	}
 
 	// 新增的 JSON 配置列在旧库中可能为 NULL，统一初始化为空对象。
